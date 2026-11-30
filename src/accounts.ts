@@ -523,6 +523,19 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     } else updateStatus(ctx, owner.providers, event.model, hasEnvironmentSelection(owner));
   });
 
+  pi.on("input", async (event, ctx) => {
+    if (event.streamingBehavior) return;
+    const providerId = toProviderId(ctx.model?.provider);
+    if (!providerId) return;
+    const owner = sessionOwners.get(ctx.sessionManager);
+    const provider = owner?.providers.get(providerId);
+    // Pi validates authentication before before_agent_start. Join pending activation
+    // here so a first prompt can use a named account even without a built-in login.
+    if (owner && provider && (!provider.started || provider.pendingSync)) {
+      await waitForCurrentProvider(providerId, owner);
+    }
+  });
+
   pi.on("before_agent_start", async (_event, ctx) => {
     // Preflight compaction may recover before this new user run. It already
     // proceeds under the replacement and must not acquire an extra continue.

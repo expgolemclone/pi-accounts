@@ -922,7 +922,7 @@ test("startup returns while locked account initialization continues and first us
   assert.equal(keys.get("anthropic"), "access-anthropic");
 });
 
-test("first use reuses the pending background provider activation", async () => {
+test("first input and first turn wait for the same pending provider activation", async () => {
   const store = new AccountStore(new InMemoryAccountStorageBackend());
   await store.write({
     version: 1,
@@ -961,16 +961,21 @@ test("first use reuses the pending background provider activation", async () => 
   await conversionStarted;
   assert.equal(startupSettled, true);
 
+  let inputSettled = false;
+  const input = Promise.resolve(mock.events.get("input")?.[0]?.({ source: "rpc", text: "ping" }, ctx)).then(() => {
+    inputSettled = true;
+  });
   let firstUseSettled = false;
   const firstUse = Promise.resolve(mock.events.get("before_agent_start")?.[0]?.({}, ctx)).then(() => {
     firstUseSettled = true;
   });
   await Promise.resolve();
+  assert.equal(inputSettled, false, "Pi checks auth after the input hook resolves");
   assert.equal(firstUseSettled, false);
   assert.equal(conversions, 1);
 
   releaseConversion();
-  await Promise.all([startup, firstUse]);
+  await Promise.all([startup, input, firstUse]);
   assert.equal(conversions, 1);
   assert.equal(keys.get("anthropic"), "access-anthropic");
   await mock.events.get("session_shutdown")?.[0]?.({}, ctx);
