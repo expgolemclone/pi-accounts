@@ -539,7 +539,7 @@ test("cancellation while shared selection publication is queued cannot change th
   const { mock, store, session } = await fixture();
   const current = await session();
   await activate(mock, current.manager, "beta");
-  const before = (await store.readProviderAsync("openai")).sharedSelection;
+  const before = (await store.readAsync()).sharedSelection;
   let entered!: () => void;
   let release!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -548,9 +548,9 @@ test("cancellation while shared selection publication is queued cannot change th
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const update = store.updateProviderAsync.bind(store);
+  const update = store.updateAsync.bind(store);
   let pause = true;
-  store.updateProviderAsync = async (...args) => {
+  store.updateAsync = async (...args) => {
     if (pause) {
       pause = false;
       entered();
@@ -565,7 +565,7 @@ test("cancellation while shared selection publication is queued cannot change th
     controller.abort();
     release();
     assert.equal((await pending).code, "cancelled");
-    assert.deepEqual((await store.readProviderAsync("openai")).sharedSelection, before);
+    assert.deepEqual((await store.readAsync()).sharedSelection, before);
     assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
   } finally {
     release();

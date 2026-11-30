@@ -40,6 +40,45 @@ function pong(response: ServerResponse, text = "pong") {
   response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
 }
 
+test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %s", async (outcome) => {
+  const token = `header.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-id" } })).toString("base64url")}.signature`;
+  let requests = 0;
+  let authorization: string | undefined;
+  let accountId: string | undefined;
+  const server = createServer((request, response) => {
+    requests++;
+    authorization = request.headers.authorization;
+    accountId = request.headers["chatgpt-account-id"] as string | undefined;
+    request.resume();
+    request.on("end", () => {
+      if (outcome === "pong") pong(response);
+      else {
+        response.writeHead(429, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+        );
+      }
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/backend-api`;
+    const codexModel: Model<"openai-codex-responses"> = {
+      ...model,
+      provider: "openai-codex",
+      api: "openai-codex-responses",
+      baseUrl,
+    };
+    assert.equal(await runSourceProbe(codexModel, { apiKey: token }, AbortSignal.timeout(30_000)), outcome);
+    assert.equal(requests, 1);
+    assert.equal(authorization, `Bearer ${token}`);
+    assert.equal(accountId, "fixture-id");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+});
+
 describe.each(["source", "bundled"])("%s probe", (mode) => {
   let runProbeProcess = runSourceProbe;
   let root: string | undefined;

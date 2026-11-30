@@ -1,13 +1,28 @@
-import { type Api, lazyStream, type Model, type ModelAuth, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import {
+  type Api,
+  lazyStream,
+  type Model,
+  type ModelAuth,
+  type ProviderStreams,
+  type SimpleStreamOptions,
+} from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AccountStore, StoredCredential } from "./account-store.js";
-import type { AccountProviderAdapter } from "./oauth.js";
+import type { AccountProviderAdapter, AccountProviderId } from "./oauth.js";
 import type { probeAccount } from "./quota-probe.js";
 import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.js";
-import { QuotaTracker, type StreamWrapper } from "./quota-tracking.js";
-import type { SharedSelection } from "./shared-selection.js";
+import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.js";
+import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.js";
 
-type RequestAuth = { selection: SharedSelection; credential?: StoredCredential; auth: ModelAuth };
+export type OpenAIRequestAuth = {
+  selection: SharedSelection;
+  credential?: StoredCredential;
+  auth: ModelAuth;
+  targetProvider: OpenAIPoolProviderId;
+  targetModel: Model<Api>;
+  targetStream?: ProviderStreams["streamSimple"];
+};
+
 type Pending = { revision: string; controller: AbortController; outcome?: RecoveryResult; completion?: Promise<void> };
 type SessionRequests = {
   tail: Promise<void>;
@@ -27,8 +42,12 @@ export class OpenAIRequests {
     private readonly pi: ExtensionAPI,
     private readonly store: AccountStore,
     private readonly recovery: QuotaRecovery,
-    private readonly adapter: AccountProviderAdapter,
-    private readonly prepare: (ctx: ExtensionContext, signal: AbortSignal, model: Model<Api>) => Promise<RequestAuth>,
+    private readonly adapters: ReadonlyMap<AccountProviderId, AccountProviderAdapter>,
+    private readonly prepare: (
+      ctx: ExtensionContext,
+      signal: AbortSignal,
+      model: Model<Api>,
+    ) => Promise<OpenAIRequestAuth>,
     private readonly current: (ctx: ExtensionContext) => boolean,
     private readonly snapshot: () => SharedSelection | undefined,
     private readonly probe: typeof probeAccount = async (...args) => {
@@ -72,8 +91,8 @@ export class OpenAIRequests {
     pending.completion = this.recovery
       .recover(
         selection,
-        (name, credential, probeSignal) =>
-          this.probe(this.store, this.adapter, ctx, model, name, credential, probeSignal),
+        (candidate, credential, probeSignal) =>
+          this.probe(this.store, this.adapters, ctx, model, candidate, credential, probeSignal),
         operation,
         retryToken,
         round,
@@ -119,11 +138,7 @@ export class OpenAIRequests {
     ownerSignal: AbortSignal,
   ): StreamWrapper {
     return (stream) => (model, context, options) => {
-      if (
-        model.provider !== "openai" ||
-        model.api !== "openai-responses" ||
-        new URL(model.baseUrl).origin !== "https://api.openai.com"
-      ) {
+      if (!isNativePoolModel(model)) {
         return stream(model, context, options);
       }
       const session = this.session(ctx);
@@ -138,7 +153,7 @@ export class OpenAIRequests {
         session.tail = new Promise<void>((resolve) => {
           release = resolve;
         });
-        let ready: RequestAuth;
+        let ready: OpenAIRequestAuth;
         try {
           await previous;
           signal.throwIfAborted();
@@ -148,15 +163,28 @@ export class OpenAIRequests {
         }
         signal.throwIfAborted();
         if (!this.current(ctx)) throw new Error("Accounts session was replaced before the request.");
-        const headers = { ...options?.headers, ...ready.auth.headers };
+        const crossProvider = ready.targetProvider !== model.provider;
+        const headers: Record<string, string | null> = {};
         for (const [name, value] of Object.entries(options?.headers ?? {})) {
-          if (name.toLowerCase() !== "authorization") continue;
-          if (value !== `Bearer ${options?.apiKey}`)
-            throw new Error("OpenAI request authentication conflicts with the shared selection.");
-          delete headers[name];
-          if (ready.auth.apiKey) headers.Authorization = `Bearer ${ready.auth.apiKey}`;
+          const lower = name.toLowerCase();
+          if (lower === "authorization") {
+            if (value !== `Bearer ${options?.apiKey}`) {
+              throw new Error("OpenAI request authentication conflicts with the shared selection.");
+            }
+            if (!crossProvider && ready.auth.apiKey) headers.Authorization = `Bearer ${ready.auth.apiKey}`;
+            continue;
+          }
+          if (crossProvider && (lower === "chatgpt-account-id" || lower === "openai-beta")) continue;
+          headers[name] = value;
+        }
+        for (const [name, value] of Object.entries(ready.auth.headers ?? {})) {
+          headers[name] = value;
         }
         const next: SimpleStreamOptions = { ...options, apiKey: ready.auth.apiKey, headers, signal };
+        const dispatch = crossProvider ? ready.targetStream : stream;
+        if (!dispatch) {
+          throw new Error(`Shared OpenAI target stream for "${ready.targetProvider}" is unavailable.`);
+        }
         const account = ready.selection.account;
         const credential = ready.credential;
         if (account !== null && credential?.type === "oauth") {
@@ -166,7 +194,7 @@ export class OpenAIRequests {
           if (!this.current(ctx)) throw new Error("Accounts session was replaced before the request.");
           const tracked = this.tracker.wrap(
             ctx,
-            account,
+            { provider: ready.targetProvider, account },
             credential,
             signal,
             ready.selection,
@@ -174,9 +202,11 @@ export class OpenAIRequests {
             retryToken,
             round,
           );
-          return tracked ? tracked(stream)(model, context, next) : stream(model, context, next);
+          return tracked
+            ? tracked(dispatch)(ready.targetModel, context, next)
+            : dispatch(ready.targetModel, context, next);
         }
-        return stream(model, context, next);
+        return dispatch(ready.targetModel, context, next);
       });
     };
   }

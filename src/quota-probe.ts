@@ -6,10 +6,12 @@ import type { Api, Model, ModelAuth } from "@earendil-works/pi-ai";
 import { type ExtensionContext, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
 import { type AccountStore, credentialGeneration, getOwnCredential, type StoredCredential } from "./account-store.js";
-import { type AccountProviderAdapter, resolveProviderOAuth } from "./oauth.js";
+import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
 import { type ProbeInput, parseProbeReply } from "./quota/probe-protocol.js";
 import { QuotaRecoveryError } from "./quota-failure.js";
+import { isNativePoolModel } from "./quota-tracking.js";
 import { refreshAccountCredential } from "./runtime-auth.js";
+import type { OpenAIPoolCandidate, OpenAIPoolProviderId } from "./shared-selection.js";
 
 // Node does not strip TypeScript inside node_modules. Only loader bootstrap is untyped;
 // inference, resource isolation and IPC handling live in the typechecked worker module.
@@ -133,30 +135,41 @@ export async function runProbeProcess(
   }
 }
 
+export function resolvePoolModelForProvider(
+  ctx: ExtensionContext,
+  provider: OpenAIPoolProviderId,
+  model: Model<Api>,
+): Model<Api> | undefined {
+  if (model.provider === provider) return isNativePoolModel(model, provider) ? model : undefined;
+  const candidate = ctx.modelRegistry.find(provider, model.id);
+  return candidate && isNativePoolModel(candidate, provider) ? candidate : undefined;
+}
+
 export async function probeAccount(
   store: AccountStore,
-  adapter: AccountProviderAdapter,
+  adapters: ReadonlyMap<AccountProviderId, AccountProviderAdapter>,
   ctx: ExtensionContext,
   model: Model<Api>,
-  name: string,
+  candidate: OpenAIPoolCandidate,
   expected: StoredCredential,
   signal: AbortSignal,
-): Promise<"pong" | "quota"> {
-  if (
-    model.provider !== "openai" ||
-    model.api !== "openai-responses" ||
-    new URL(model.baseUrl).origin !== "https://api.openai.com"
-  )
-    throw new Error("OpenAI native probe model is unavailable.");
+): Promise<"pong" | "quota" | "unsupported"> {
+  const adapter = adapters.get(candidate.provider);
+  if (!adapter) return "unsupported";
+  const targetModel = resolvePoolModelForProvider(ctx, candidate.provider, model);
+  if (!targetModel) {
+    if (candidate.provider === model.provider) throw new Error("OpenAI native probe model is unavailable.");
+    return "unsupported";
+  }
   const generation = credentialGeneration(expected);
   const state = await store
     .updateProviderAsync(
-      "openai",
+      candidate.provider,
       async (current) => {
-        if (!generation || credentialGeneration(getOwnCredential(current.accounts, name)) !== generation) {
+        if (!generation || credentialGeneration(getOwnCredential(current.accounts, candidate.account)) !== generation) {
           throw new Error("OpenAI candidate was replaced before probing.");
         }
-        return refreshAccountCredential(current, name, adapter, ctx, Date.now(), signal);
+        return refreshAccountCredential(current, candidate.account, adapter, ctx, Date.now(), signal);
       },
       signal,
     )
@@ -165,14 +178,15 @@ export async function probeAccount(
       throw new QuotaRecoveryError("credential");
     });
   signal.throwIfAborted();
-  const credential = getOwnCredential(state.accounts, name);
-  if (credential?.type !== "oauth" || credentialGeneration(credential) !== generation)
+  const credential = getOwnCredential(state.accounts, candidate.account);
+  if (credential?.type !== "oauth" || credentialGeneration(credential) !== generation) {
     throw new QuotaRecoveryError("credential");
+  }
   const auth = await resolveProviderOAuth(adapter, ctx)
     .toAuth(credential)
     .catch(() => {
       throw new QuotaRecoveryError("credential");
     });
   signal.throwIfAborted();
-  return runProbeProcess(model, auth, signal);
+  return runProbeProcess(targetModel, auth, signal);
 }

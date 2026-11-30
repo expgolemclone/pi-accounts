@@ -7,7 +7,7 @@ import { test } from "vitest";
 import { AccountStore, type StoredCredential } from "../src/account-store.js";
 import { QuotaRecoveryError } from "../src/quota-failure.js";
 import { QuotaRecovery } from "../src/quota-recovery.js";
-import { OpenAISelection } from "../src/shared-selection.js";
+import { type OpenAIPoolCandidate, OpenAISelection } from "../src/shared-selection.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
 
 const credential = (id: string): StoredCredential => ({
@@ -89,8 +89,8 @@ test("the failed account is excluded and each candidate is attempted once withou
     const attempted: string[] = [];
     const result = await h.createRecovery().recover(
       h.failed,
-      async (name) => {
-        attempted.push(name);
+      async (candidate) => {
+        attempted.push(candidate.account);
         return "quota";
       },
       new AbortController().signal,
@@ -101,6 +101,33 @@ test("the failed account is excluded and each candidate is attempted once withou
     assert.equal((await h.selection.ensure()).revision, h.failed.revision);
     assert.match(result.status === "stopped" ? result.message : "", /Send a new request to retry/);
     assert.doesNotMatch(JSON.stringify(result), /eligible at|hours|retryAt/);
+  }));
+
+test("the sweep deadline reserves time for every candidate in a larger pool", async () =>
+  fixture(async (h) => {
+    await h.store.updateProvider("openai-codex", () => ({
+      accounts: { a: credential("a"), b: credential("b"), c: credential("c") },
+    }));
+    const started = deferred<void>();
+    const controller = new AbortController();
+    const result = h.createRecovery().recover(
+      h.failed,
+      async (_candidate, _credential, signal) => {
+        started.resolve();
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        return "pong";
+      },
+      controller.signal,
+    );
+    await started.promise;
+    const data = JSON.parse(await readFile(h.recoveryFile, "utf8"));
+    const round = data.rounds[h.failed.revision];
+    assert.equal(round.remaining.length, 5);
+    assert.ok(round.deadline - round.startedAt >= 500_000);
+    controller.abort();
+    assert.equal((await result).status, "stopped");
   }));
 
 test("non-quota probe failures stop without trying more candidates", async () =>
@@ -123,9 +150,9 @@ for (const reason of ["credential", "authentication"] as const) {
     fixture(async (h) => {
       const attempted: string[] = [];
       const signal = new AbortController().signal;
-      const probe = async (name: string) => {
-        attempted.push(name);
-        if (name === "first") throw new QuotaRecoveryError(reason);
+      const probe = async (candidate: OpenAIPoolCandidate) => {
+        attempted.push(candidate.account);
+        if (candidate.account === "first") throw new QuotaRecoveryError(reason);
         return "pong" as const;
       };
       const ready = await h.createRecovery().recover(h.failed, probe, signal);
@@ -144,8 +171,8 @@ for (const reason of ["credential", "authentication"] as const) {
     fixture(async (h) => {
       const attempted: string[] = [];
       const signal = new AbortController().signal;
-      const probe = async (name: string) => {
-        attempted.push(name);
+      const probe = async (candidate: OpenAIPoolCandidate) => {
+        attempted.push(candidate.account);
         throw new QuotaRecoveryError(reason);
       };
       const recovery = h.createRecovery();
@@ -165,8 +192,8 @@ for (const reason of ["credential", "authentication"] as const) {
       const controller = new AbortController();
       const stopped = await h.createRecovery().recover(
         h.failed,
-        async (name) => {
-          attempted.push(name);
+        async (candidate) => {
+          attempted.push(candidate.account);
           controller.abort();
           throw new QuotaRecoveryError(reason);
         },
@@ -285,8 +312,8 @@ test("real quota failures resume the same sweep and concurrent continuations sha
   fixture(async (h) => {
     const attempted: string[] = [];
     const signal = new AbortController().signal;
-    const probe = async (name: string) => {
-      attempted.push(name);
+    const probe = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
       return "pong" as const;
     };
     const first = await h.createRecovery().recover(h.failed, probe, signal);
@@ -296,8 +323,8 @@ test("real quota failures resume the same sweep and concurrent continuations sha
     const replacement = await h.selection.ensure();
     const started = deferred<void>();
     const release = deferred<"pong">();
-    const nextProbe = async (name: string) => {
-      attempted.push(name);
+    const nextProbe = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
       started.resolve();
       return release.promise;
     };
@@ -332,8 +359,8 @@ test("a delayed waiter follows the same sweep across verified replacements", asy
     const attempted: string[] = [];
     const leader = h.createRecovery().recover(
       h.failed,
-      async (name) => {
-        attempted.push(name);
+      async (candidate) => {
+        attempted.push(candidate.account);
         started.resolve();
         return release.promise;
       },
@@ -363,8 +390,8 @@ test("a delayed waiter follows the same sweep across verified replacements", asy
     if (first.status !== "ready") return;
     const second = await h.createRecovery().recover(
       await h.selection.ensure(),
-      async (name) => {
-        attempted.push(name);
+      async (candidate) => {
+        attempted.push(candidate.account);
         return "pong";
       },
       signal,
@@ -388,8 +415,8 @@ test("a competing fresh sweep supersedes an older continuation without borrowing
     const release = deferred<"pong">();
     const fresh = h.createRecovery().recover(
       replacement,
-      async (name) => {
-        assert.equal(name, "failed");
+      async (candidate) => {
+        assert.equal(candidate.account, "failed");
         started.resolve();
         return release.promise;
       },
@@ -416,9 +443,9 @@ test("quota probes consume candidates too and accounts added mid-sweep do not ex
   fixture(async (h) => {
     const attempted: string[] = [];
     const signal = new AbortController().signal;
-    const probe = async (name: string) => {
-      attempted.push(name);
-      return name === "first" ? ("quota" as const) : ("pong" as const);
+    const probe = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
+      return candidate.account === "first" ? ("quota" as const) : ("pong" as const);
     };
     const ready = await h.createRecovery().recover(h.failed, probe, signal);
     assert.equal(ready.status, "ready");
@@ -440,8 +467,8 @@ test("removed remaining candidates are skipped without repeating earlier probes"
   fixture(async (h) => {
     const signal = new AbortController().signal;
     const attempted: string[] = [];
-    const probe = async (name: string) => {
-      attempted.push(name);
+    const probe = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
       return "pong" as const;
     };
     const ready = await h.createRecovery().recover(h.failed, probe, signal);
@@ -464,7 +491,7 @@ test("a manual selection invalidates a continuation instead of starting another 
     const ready = await h.createRecovery().recover(h.failed, async () => "pong", signal);
     assert.equal(ready.status, "ready");
     if (ready.status !== "ready") return;
-    const manual = await h.selection.select("second");
+    const manual = await h.selection.select({ provider: "openai", account: "second" });
     assert.ok(manual);
     const stopped = await h.createRecovery().recover(
       manual,
@@ -481,25 +508,28 @@ test("a manual selection invalidates a continuation instead of starting another 
 
 test("a replaced credential prevents publication of a stale successful probe", async () =>
   fixture(async (h) => {
-    const started = deferred<string>();
+    const started = deferred<OpenAIPoolCandidate>();
     const release = deferred<"pong">();
     const task = h.createRecovery().recover(
       h.failed,
-      async (name) => {
-        started.resolve(name);
+      async (candidate) => {
+        started.resolve(candidate);
         return release.promise;
       },
       new AbortController().signal,
     );
     const candidate = await started.promise;
-    await h.store.updateProvider("openai", (state) => ({
+    await h.store.updateProvider(candidate.provider, (state) => ({
       ...state,
-      accounts: { ...state.accounts, [candidate]: credential("replacement") },
+      accounts: { ...state.accounts, [candidate.account]: credential("replacement") },
     }));
     release.resolve("pong");
     assert.equal((await task).status, "stopped");
     assert.equal((await h.selection.ensure()).revision, h.failed.revision);
-    assert.equal((await h.store.readProviderAsync("openai")).accounts[candidate]?.piAccountsGeneration, "replacement");
+    assert.equal(
+      (await h.store.readProviderAsync(candidate.provider)).accounts[candidate.account]?.piAccountsGeneration,
+      "replacement",
+    );
   }));
 
 test("a fresh native request can restart a stopped round immediately; concurrent and late failures still coalesce", async () =>
@@ -508,8 +538,8 @@ test("a fresh native request can restart a stopped round immediately; concurrent
     const signal = new AbortController().signal;
     assert.equal(await recovery.retryToken(h.failed, signal), undefined);
     const attempted: string[] = [];
-    const quota = async (name: string) => {
-      attempted.push(name);
+    const quota = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
       return "quota" as const;
     };
     const first = await recovery.recover(h.failed, quota, signal);
@@ -521,8 +551,8 @@ test("a fresh native request can restart a stopped round immediately; concurrent
 
     const started = deferred<void>();
     const release = deferred<"quota">();
-    const probe = async (name: string) => {
-      attempted.push(name);
+    const probe = async (candidate: OpenAIPoolCandidate) => {
+      attempted.push(candidate.account);
       started.resolve();
       return release.promise;
     };
@@ -596,7 +626,7 @@ test("old stopped records do not impose a waiting period and unknown recovery fi
     await writeFile(
       h.recoveryFile,
       JSON.stringify({
-        version: 2,
+        version: 3,
         future: { keep: true },
         rounds: {
           [h.failed.revision]: {
@@ -618,22 +648,28 @@ test("old stopped records do not impose a waiting period and unknown recovery fi
     assert.deepEqual(JSON.parse(await readFile(h.recoveryFile, "utf8")).future, { keep: true });
   }));
 
-test("obsolete recovery state is discarded without inheriting an earlier sweep or cooldown", async () =>
-  fixture(async (h) => {
-    await writeFile(
-      h.recoveryFile,
-      JSON.stringify({
-        version: 1,
-        rounds: { [h.failed.revision]: { result: { status: "stopped", message: "obsolete" } } },
-      }),
-    );
-    const recovery = h.createRecovery();
-    assert.equal(await recovery.retryToken(h.failed), undefined);
-    assert.equal((await recovery.recover(h.failed, async () => "pong", new AbortController().signal)).status, "ready");
-    assert.equal(JSON.parse(await readFile(h.recoveryFile, "utf8")).version, 2);
-  }));
+test.each([1, 2])(
+  "obsolete version %i recovery state is discarded without inheriting an earlier sweep or cooldown",
+  async (version) =>
+    fixture(async (h) => {
+      await writeFile(
+        h.recoveryFile,
+        JSON.stringify({
+          version,
+          rounds: { [h.failed.revision]: { result: { status: "stopped", message: "obsolete" } } },
+        }),
+      );
+      const recovery = h.createRecovery();
+      assert.equal(await recovery.retryToken(h.failed), undefined);
+      assert.equal(
+        (await recovery.recover(h.failed, async () => "pong", new AbortController().signal)).status,
+        "ready",
+      );
+      assert.equal(JSON.parse(await readFile(h.recoveryFile, "utf8")).version, 3);
+    }),
+);
 
-test.each(["{", "[]", '{"version":3,"rounds":{}}', '{"version":2,"rounds":{"invalid":1}}'])(
+test.each(["{", "[]", '{"version":4,"rounds":{}}', '{"version":3,"rounds":{"invalid":1}}'])(
   "invalid recovery files are not overwritten: %s",
   async (raw) =>
     fixture(async (h) => {
@@ -645,3 +681,30 @@ test.each(["{", "[]", '{"version":3,"rounds":{}}', '{"version":2,"rounds":{"inva
       assert.equal(await readFile(h.recoveryFile, "utf8"), raw);
     }),
 );
+
+test("unified sweep covers OpenAI and Codex candidates and skips unsupported models", async () =>
+  fixture(async (h) => {
+    await h.store.updateProvider("openai-codex", () => ({
+      accounts: { codexA: credential("codexA"), codexB: credential("codexB") },
+    }));
+    const signal = new AbortController().signal;
+    const attempted: string[] = [];
+    const first = await h.createRecovery().recover(
+      h.failed,
+      async (candidate) => {
+        attempted.push(`${candidate.provider}:${candidate.account}`);
+        if (candidate.provider === "openai") return "quota";
+        if (candidate.account === "codexA") return "unsupported";
+        return "pong";
+      },
+      signal,
+    );
+    assert.equal(first.status, "ready");
+    assert.deepEqual(attempted, ["openai:first", "openai:second", "openai-codex:codexA", "openai-codex:codexB"]);
+    const current = await h.selection.ensure();
+    assert.equal(current.account, "codexB");
+    assert.equal(current.account !== null && current.provider, "openai-codex");
+    if (first.status !== "ready") return;
+    const stopped = await h.createRecovery().recover(current, async () => "pong", signal, undefined, first.round);
+    assert.equal(stopped.status, "stopped");
+  }));

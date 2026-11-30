@@ -73,14 +73,17 @@ for (const providerId of ["anthropic", "openai"] as const) {
         select: async (_title: string, options: string[]) => {
           const choice = choices.shift();
           assert.ok(choice && options.includes(choice));
-          if (choice === "older") pauseNextRead = true;
+          if (choice === "older" || choice === "older (OpenAI)") pauseNextRead = true;
           return choice;
         },
       });
       await mock.events.get("session_start")?.[0]?.({}, ctx);
       await mock.events.get("before_agent_start")?.[0]?.({}, ctx);
       const menu = (account: string) => {
-        choices.push("Switch Fixture account", account);
+        choices.push(
+          providerId === "openai" ? "Switch OpenAI account" : "Switch Fixture account",
+          providerId === "openai" ? `${account} (OpenAI)` : account,
+        );
         return Promise.resolve(mock.commands.get("accounts")?.handler("", ctx));
       };
       const protocol = (account: string) =>

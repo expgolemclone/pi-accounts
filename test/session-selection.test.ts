@@ -30,14 +30,14 @@ test("session account selections restore the latest matching session snapshot", 
     customEntry(
       createAccountSelectionEntryData("current-session", {
         anthropic: "work",
-        "openai-codex": null,
+        "github-copilot": null,
       }),
       "current1",
     ),
     customEntry(
       createAccountSelectionEntryData("current-session", {
         anthropic: "personal",
-        "openai-codex": null,
+        "github-copilot": null,
       }),
       "current2",
     ),
@@ -50,7 +50,7 @@ test("session account selections restore the latest matching session snapshot", 
       { ...restored.selections },
       {
         anthropic: "personal",
-        "openai-codex": null,
+        "github-copilot": null,
       },
     );
   }
@@ -72,15 +72,19 @@ test("session account selections preserve valid unknown providers and own proper
   );
 });
 
-test("shared OpenAI selection is neither persisted nor restored from session snapshots", () => {
-  const data = createAccountSelectionEntryData("session", { openai: "shared", anthropic: "work" });
+test("shared OpenAI and Codex selections are neither persisted nor restored from session snapshots", () => {
+  const data = createAccountSelectionEntryData("session", {
+    openai: "shared",
+    "openai-codex": "codex",
+    anthropic: "work",
+  });
   assert.deepEqual({ ...data.providers }, { anthropic: "work" });
   const restored = restoreAccountSelections(
     [
       customEntry({
         version: 1,
         sessionId: "session",
-        providers: { openai: { obsolete: true }, anthropic: "work" },
+        providers: { openai: { obsolete: true }, "openai-codex": "legacy-codex", anthropic: "work" },
       }),
     ],
     "session",

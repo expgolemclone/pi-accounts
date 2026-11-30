@@ -344,7 +344,7 @@ describe("generated runtime", () => {
       JSON.stringify({
         version: 1,
         providers: {
-          "openai-codex": {
+          anthropic: {
             accounts: {
               work: {
                 type: "oauth",
@@ -358,7 +358,7 @@ describe("generated runtime", () => {
       }),
       { mode: 0o600 },
     );
-    const choices = ["Set default account", "OpenAI Codex", "work"];
+    const choices = ["Set default account", "Anthropic", "work"];
     await command.handler("", {
       ...ctx,
       mode: "rpc",
@@ -366,7 +366,7 @@ describe("generated runtime", () => {
       ui: { ...ctx.ui, select: async () => choices.shift() },
     } as never);
     assert.equal(choices.length, 0);
-    assert.equal(JSON.parse(await readFile(accountsFile, "utf8")).providers["openai-codex"].active, "work");
+    assert.equal(JSON.parse(await readFile(accountsFile, "utf8")).providers.anthropic.active, "work");
     assert.match(notifications.at(-1) ?? "", /new sessions: work.*unchanged/u);
   });
 });

@@ -32,9 +32,12 @@ test("accounts registers only the interactive /accounts command and lifecycle ho
 
   assert.deepEqual([...mock.commands.keys()].sort(), ["accounts"]);
   assert.deepEqual([...mock.events.keys()].sort(), [
+    "agent_before_settle",
+    "agent_settled",
     "before_agent_start",
     "input",
     "model_select",
+    "session_compact_failed",
     "session_shutdown",
     "session_start",
     "turn_start",
@@ -72,7 +75,8 @@ for (const providerId of ["anthropic", "openai"] as const) {
         refreshOnCreate: false,
       });
       const registry = new ModelRegistry(runtime);
-      const choices = [`Switch ${provider.displayName} account`, "removed"];
+      const removedLabel = providerId === "openai" ? "removed (OpenAI)" : "removed";
+      const choices = [`Switch ${provider.displayName} account`, removedLabel];
       const sessionManager = createTestSessionManager();
       const { ctx, notifications } = createMockContext({
         mode,
@@ -83,7 +87,7 @@ for (const providerId of ["anthropic", "openai"] as const) {
         select: async (_title: string, options: string[]) => {
           const choice = choices.shift();
           assert.ok(choice && options.includes(choice));
-          if (choice === "removed") {
+          if (choice === removedLabel) {
             await store.updateProvider(providerId, (state) => ({
               ...state,
               accounts: { initial: credential("initial") },
@@ -143,7 +147,7 @@ test("accounts menu summarizes all supported providers and prioritizes current p
 
   assert.match(selectCalls[0]?.title ?? "", /Current model:\nAnthropic \/ claude/);
   assert.match(selectCalls[0]?.title ?? "", /Anthropic: work/);
-  assert.match(selectCalls[0]?.title ?? "", /OpenAI Codex: default/);
+  assert.doesNotMatch(selectCalls[0]?.title ?? "", /OpenAI Codex:/);
   assert.match(selectCalls[0]?.title ?? "", /GitHub Copilot: default/);
   assert.match(selectCalls[0]?.title ?? "", /Kimi For Coding: default/);
   assert.match(selectCalls[0]?.title ?? "", /Meta: default/);
@@ -173,8 +177,7 @@ test("accounts recovery routes to the invalid provider without dead current-prov
     sessionId: sessionManager.getSessionId(),
     providers: {
       anthropic: null,
-      "github-copilot": null,
-      "openai-codex": "missing",
+      "github-copilot": "missing",
     },
   });
   const { registry } = runtimeHarness(mock);
@@ -224,16 +227,24 @@ test("accounts menu uses generic provider switch for unsupported current models"
   ]);
 });
 
-test("switch another provider account selects provider before account", async () => {
+test("switch another provider account selects unified OpenAI pool and lists OpenAI and Codex accounts side by side", async () => {
   const store = new AccountStore(new InMemoryAccountStorageBackend());
   await store.write({
     version: 1,
-    providers: { "openai-codex": { accounts: { work: credential("codex") } } },
+    providers: {
+      openai: { active: "alpha", accounts: { alpha: credential("openai-alpha") } },
+      "openai-codex": { accounts: { work: credential("codex") } },
+    },
   });
   const mock = createMockPi();
   accountsExtension(mock.pi, {
     store,
-    providers: [fakeProvider("openai-codex"), fakeProvider("anthropic"), fakeProvider("github-copilot")],
+    providers: [
+      fakeProvider("openai"),
+      fakeProvider("openai-codex"),
+      fakeProvider("anthropic"),
+      fakeProvider("github-copilot"),
+    ],
   });
   const { registry, keys } = runtimeHarness(mock);
   const sessionManager = createTestSessionManager();
@@ -243,15 +254,63 @@ test("switch another provider account selects provider before account", async ()
       modelRegistry: registry,
       sessionManager,
     },
-    { selections: ["Switch another provider’s account", "OpenAI Codex", "work"] },
+    { selections: ["Switch another provider’s account", "OpenAI", "work (Codex)"] },
   );
 
   await mock.commands.get("accounts")?.handler("ignored", ctx);
 
-  assert.equal((await store.readProviderAsync("openai-codex")).active, undefined);
-  assert.equal(latestSessionSelections(sessionManager)["openai-codex"], "work");
+  assert.equal((await store.readProviderAsync("openai")).active, undefined);
+  assert.equal((await store.readProviderAsync("openai-codex")).active, "work");
   assert.equal(keys.get("openai-codex"), "access-codex");
-  assert.deepEqual(selectCalls[1]?.options, ["OpenAI Codex"]);
+  assert.deepEqual(selectCalls[1]?.options, ["OpenAI"]);
+  assert.deepEqual(selectCalls[2]?.options, ["alpha (OpenAI)", "work (Codex)"]);
+});
+
+test("unified OpenAI switch menu appears at top for both openai and openai-codex models with all pool accounts side by side", async () => {
+  for (const currentModel of [
+    { provider: "openai", id: "gpt-5.5" },
+    { provider: "openai-codex", id: "codex" },
+  ]) {
+    const store = new AccountStore(new InMemoryAccountStorageBackend());
+    await store.write({
+      version: 1,
+      providers: {
+        openai: {
+          active: "fuji",
+          accounts: { ayaka: credential("ayaka"), fuji: credential("fuji") },
+        },
+        "openai-codex": {
+          accounts: { sajob: credential("sajob") },
+        },
+      },
+    });
+    const mock = createMockPi();
+    accountsExtension(mock.pi, {
+      store,
+      providers: [fakeProvider("openai"), fakeProvider("openai-codex"), fakeProvider("anthropic")],
+    });
+    const { registry, keys } = runtimeHarness(mock);
+    const sessionManager = createTestSessionManager();
+    const { ctx, selectCalls } = createInteractiveAccountContext(
+      {
+        model: currentModel,
+        modelRegistry: registry,
+        sessionManager,
+      },
+      { selections: ["Switch OpenAI account", "sajob (Codex)"] },
+    );
+
+    await startSessionAndWaitForCurrentProvider(mock, ctx);
+    await mock.commands.get("accounts")?.handler("ignored", ctx);
+
+    assert.match(selectCalls[0]?.title ?? "", /OpenAI: fuji \(OpenAI\)/);
+    assert.doesNotMatch(selectCalls[0]?.title ?? "", /OpenAI Codex:/);
+    assert.equal(selectCalls[0]?.options[0], "Switch OpenAI account");
+    assert.deepEqual(selectCalls[1]?.options, ["ayaka (OpenAI)", "sajob (Codex)", "default"]);
+    assert.equal(keys.get("openai-codex"), "access-sajob");
+    assert.equal((await store.readProviderAsync("openai-codex")).active, "sajob");
+    assert.equal((await store.readProviderAsync("openai")).active, undefined);
+  }
 });
 
 test("remove account confirms and active removal restores default provider auth", async () => {

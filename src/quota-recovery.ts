@@ -2,15 +2,19 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import {
-  type AccountStore,
-  credentialGeneration,
-  getOwnCredential,
-  parseAccountName,
-  type StoredCredential,
-} from "./account-store.js";
+import { type AccountStore, credentialGeneration, parseAccountName, type StoredCredential } from "./account-store.js";
 import { QuotaRecoveryError } from "./quota-failure.js";
-import { type OpenAISelection, readSharedSelection, type SharedSelection } from "./shared-selection.js";
+import {
+  getPoolCredential,
+  isOpenAIPoolProvider,
+  listOpenAIPoolAccounts,
+  type OpenAIPoolCandidate,
+  type OpenAISelection,
+  poolCandidateKey,
+  readSharedSelection,
+  type SharedSelection,
+  samePoolCandidate,
+} from "./shared-selection.js";
 import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.js";
 
 export type RecoveryResult =
@@ -20,28 +24,39 @@ type Round = {
   // Ownership spans the sweep; the selection revision fences each representative.
   owner: string;
   revision: string;
-  remaining: string[];
+  remaining: OpenAIPoolCandidate[];
   startedAt: number;
   deadline: number;
   result?: RecoveryResult;
 };
-type RecoveryData = { version: 2; rounds: Record<string, Round>; [key: string]: unknown };
+type RecoveryData = { version: 3; rounds: Record<string, Round>; [key: string]: unknown };
 export type CandidateProbe = (
-  name: string,
+  candidate: OpenAIPoolCandidate,
   credential: StoredCredential,
   signal: AbortSignal,
-) => Promise<"pong" | "quota">;
+) => Promise<"pong" | "quota" | "unsupported">;
 const ROUND_TIMEOUT_MS = 180_000;
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
   message: "A newer OpenAI recovery round superseded this failure. No automatic retry was scheduled.",
 };
 
+function isValidCandidate(value: unknown): value is OpenAIPoolCandidate {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Partial<OpenAIPoolCandidate>;
+  return (
+    typeof candidate.provider === "string" &&
+    isOpenAIPoolProvider(candidate.provider) &&
+    typeof candidate.account === "string" &&
+    parseAccountName(candidate.account).ok
+  );
+}
+
 function parse(raw: string | undefined): RecoveryData {
-  const value = raw === undefined ? { version: 2, rounds: {} } : JSON.parse(raw);
+  const value = raw === undefined ? { version: 3, rounds: {} } : JSON.parse(raw);
   // This is transient coordination state, not account data. Discard obsolete rounds.
-  if (value?.version === 1) return { version: 2, rounds: {} };
-  if (value?.version !== 2 || !value.rounds || typeof value.rounds !== "object" || Array.isArray(value.rounds)) {
+  if (value?.version === 1 || value?.version === 2) return { version: 3, rounds: {} };
+  if (value?.version !== 3 || !value.rounds || typeof value.rounds !== "object" || Array.isArray(value.rounds)) {
     throw new Error("Invalid accounts recovery.json.");
   }
   const rounds = Object.create(null) as Record<string, Round>;
@@ -56,8 +71,8 @@ function parse(raw: string | undefined): RecoveryData {
       typeof round.revision !== "string" ||
       !round.revision ||
       !Array.isArray(round.remaining) ||
-      round.remaining.some((name) => typeof name !== "string" || !parseAccountName(name).ok) ||
-      new Set(round.remaining).size !== round.remaining.length ||
+      !round.remaining.every(isValidCandidate) ||
+      new Set(round.remaining.map(poolCandidateKey)).size !== round.remaining.length ||
       !Number.isSafeInteger(round.startedAt) ||
       (round.startedAt as number) < 0 ||
       !Number.isSafeInteger(round.deadline) ||
@@ -81,9 +96,9 @@ export class QuotaRecovery {
     private readonly store: AccountStore,
     private readonly selection: OpenAISelection,
     private readonly backend: AccountStorageBackend = new FileAccountStorageBackend(
-      join(getAgentDir(), "extensions", "accounts", "recovery.json"),
+      join(getAgentDir(), "extensions", "accounts", "pool-recovery.json"),
     ),
-    private readonly timeoutMs = ROUND_TIMEOUT_MS,
+    private readonly timeoutMs?: number,
   ) {}
 
   /** Only a request begun after a stopped round may authorize a fresh sweep. */
@@ -106,8 +121,8 @@ export class QuotaRecovery {
     const { id, round, elected } = await this.backend.withLockAsync(async (raw) => {
       const id = continuation ?? failed.revision;
       const data = parse(raw);
-      const state = await this.store.readProviderAsync("openai", signal);
-      const shared = readSharedSelection(state);
+      const accountsData = await this.store.readAsync(signal);
+      const shared = readSharedSelection(accountsData);
       for (const [key, value] of Object.entries(data.rounds)) {
         if (
           value.revision !== shared?.revision &&
@@ -151,15 +166,20 @@ export class QuotaRecovery {
       }
       const remaining = advance
         ? existing.remaining
-        : Object.entries(state.accounts)
-            .filter(([name, credential]) => credential.type === "oauth" && name !== failed.account)
-            .map(([name]) => name);
+        : listOpenAIPoolAccounts(accountsData)
+            .filter(
+              ({ provider, account, credential }) =>
+                credential.type === "oauth" && !samePoolCandidate({ provider, account }, failed),
+            )
+            .map(({ provider, account }) => ({ provider, account }));
       const created: Round = {
         owner: advance ? existing.owner : owner,
         revision: failed.revision,
         remaining,
         startedAt,
-        deadline: startedAt + this.timeoutMs,
+        // Every candidate gets enough time for child startup and inference; a fixed
+        // deadline could end a large pool before the last account is even probed.
+        deadline: startedAt + (this.timeoutMs ?? Math.max(ROUND_TIMEOUT_MS, remaining.length * 100_000 + 10_000)),
       };
       data.rounds[id] = created;
       return { result: { id, round: created, elected: true }, next: `${JSON.stringify(data, null, 2)}\n` };
@@ -222,8 +242,8 @@ export class QuotaRecovery {
   ): Promise<RecoveryResult> {
     while (true) {
       signal.throwIfAborted();
-      const state = await this.store.readProviderAsync("openai", signal);
-      if (readSharedSelection(state)?.revision !== failed.revision)
+      const accountsData = await this.store.readAsync(signal);
+      if (readSharedSelection(accountsData)?.revision !== failed.revision)
         return {
           status: "stopped",
           message: "OpenAI shared selection changed; pending quota recovery was superseded.",
@@ -235,7 +255,7 @@ export class QuotaRecovery {
           message:
             "All OpenAI OAuth accounts were tried. No automatic retry was scheduled. Send a new request to retry.",
         };
-      const credential = getOwnCredential(state.accounts, candidate);
+      const credential = getPoolCredential(accountsData, candidate);
       if (credential?.type !== "oauth") continue;
       const generation = credentialGeneration(credential);
       if (!generation) throw new Error("OpenAI probe account unavailable.");
@@ -249,7 +269,7 @@ export class QuotaRecovery {
         try {
           while (!watchSignal.aborted) {
             await delay(100, undefined, { signal: watchSignal });
-            const latest = await this.store.readProviderAsync("openai", watchSignal);
+            const latest = await this.store.readAsync(watchSignal);
             if (readSharedSelection(latest)?.revision !== failed.revision) {
               probeController.abort();
               return;
@@ -259,7 +279,7 @@ export class QuotaRecovery {
           if (!watchSignal.aborted) probeController.abort();
         }
       })();
-      let outcome: "pong" | "quota";
+      let outcome: "pong" | "quota" | "unsupported";
       try {
         outcome = await probe(candidate, credential, probeSignal);
       } catch (error) {
@@ -273,11 +293,11 @@ export class QuotaRecovery {
         await watch;
       }
       probeSignal.throwIfAborted();
-      const latest = await this.store.readProviderAsync("openai", signal);
-      if (credentialGeneration(getOwnCredential(latest.accounts, candidate)) !== generation) {
+      const latest = await this.store.readAsync(signal);
+      if (credentialGeneration(getPoolCredential(latest, candidate)) !== generation) {
         throw new Error("OpenAI probe account was replaced.");
       }
-      if (outcome === "quota") continue;
+      if (outcome === "quota" || outcome === "unsupported") continue;
       // Serialize result publication with waiter expiry. No inference runs under this
       // lock; a timed-out/dead representative cannot publish after its round stopped.
       return this.backend.withLockAsync(async (raw) => {

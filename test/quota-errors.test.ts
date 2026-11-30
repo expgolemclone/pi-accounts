@@ -4,6 +4,7 @@ import { test } from "vitest";
 import {
   captureQuotaEvidence,
   OPENAI_QUOTA_CODE as code,
+  isCodexQuotaError,
   isOpenAIQuotaError,
   OPENAI_QUOTA_MESSAGE as message,
 } from "../src/quota-errors.js";
@@ -149,6 +150,35 @@ test.each([true, false])("transport suppresses only exact quota retries, limited
   ).result();
   assert.equal(result.stopReason, "error");
   assert.equal(requests, limited ? 1 : 3);
+});
+
+test.each([
+  "usage_limit_reached: exhausted",
+  "Codex error: The usage limit has been reached",
+  "You have hit your ChatGPT usage limit (Plus). Try again in ~12 min.",
+  http({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+  http({ error: { code: "rate_limit_exceeded", resets_in_seconds: 120 } }),
+])("recognizes Codex subscription quota: %s", (error) => {
+  assert.equal(isCodexQuotaError(error), true);
+});
+
+test.each([
+  "Codex error: The usage limit has been reached elsewhere",
+  http({ error: { code: "invalid_api_key", message: "The usage limit has been reached" } }),
+  http({ error: { code: "rate_limit_exceeded", message: "Too many requests" } }),
+  http({ error: { code: "usage_limit_reached" } }, 401),
+])("does not confuse Codex authentication and ordinary rate limits with quota: %s", (error) => {
+  assert.equal(isCodexQuotaError(error), false);
+});
+
+test.each([
+  [{ type: "error", error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }, true],
+  [{ type: "response.failed", response: { error: { code: "usage_not_included" } } }, true],
+  [{ type: "error", error: { code: "invalid_api_key", message: "The usage limit has been reached" } }, false],
+] as const)("captures Codex WebSocket event evidence without leaking errors across requests", (event, expected) => {
+  const evidence = captureQuotaEvidence(undefined, "openai-codex");
+  evidence.observeStreamEvent(event);
+  assert.equal(evidence.limited(), expected);
 });
 
 test("SSE transport preserves split UTF-8 bytes and captures a conflicting nested code", async () => {

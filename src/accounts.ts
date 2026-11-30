@@ -14,6 +14,7 @@ import {
   getOwnCredential,
   normalizeApiKeyCredential,
   normalizeStoredCredential,
+  type ProviderAccountsData,
   parseAccountName,
   type StoredCredential,
 } from "./account-store.js";
@@ -34,6 +35,7 @@ import {
 import { OpenAIRequests } from "./openai-requests.js";
 import type { probeAccount } from "./quota-probe.js";
 import { QuotaRecovery } from "./quota-recovery.js";
+import { isNativePoolModel } from "./quota-tracking.js";
 import {
   type EnsureActiveProviderAuthResult,
   RUNTIME_FAIL_CLOSED_API_KEY,
@@ -48,7 +50,15 @@ import {
   restoreAccountSelections,
   setAccountSelection,
 } from "./session-selection.js";
-import { OpenAISelection, readSharedSelection } from "./shared-selection.js";
+import {
+  getPoolCredential,
+  isOpenAIPoolProvider,
+  OPENAI_POOL_PROVIDERS,
+  type OpenAIPoolProviderId,
+  OpenAISelection,
+  readSharedSelection,
+  shouldPreconfigureOpenAIPool,
+} from "./shared-selection.js";
 import type { AccountStorageBackend } from "./storage.js";
 
 export {
@@ -87,8 +97,22 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
   ];
   validateProviderSet(providers, dependencies.providers === undefined);
   const adapters = new Map(providers.map((provider) => [provider.id, provider]));
-  const sessionProviders = providers.filter((provider) => provider.id !== "openai");
+  const openaiPoolProviders = providers.filter((provider) => isOpenAIPoolProvider(provider.id));
+  const sessionProviders = providers.filter((provider) => !isOpenAIPoolProvider(provider.id));
   const sessionOwners = new WeakMap<ExtensionContext["sessionManager"], SessionSelectionOwner>();
+
+  if (openaiPoolProviders.length > 0 && process.env.PI_ACCOUNT === undefined) {
+    try {
+      if (shouldPreconfigureOpenAIPool(store.read())) {
+        for (const provider of openaiPoolProviders) {
+          pi.registerProvider(provider.id, { apiKey: RUNTIME_FAIL_CLOSED_API_KEY });
+        }
+      }
+    } catch {
+      // Unreadable or invalid account storage is reported during session_start.
+    }
+  }
+
   registerOAuthCredentialSource(pi, [
     {
       offerCredential(data) {
@@ -167,7 +191,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
           new RuntimeAuthCoordinator(
             provider,
             RUNTIME_FAIL_CLOSED_API_KEY,
-            provider.id === "openai"
+            isOpenAIPoolProvider(provider.id)
               ? (ctx, name, credential, signal) => openaiRequests?.wrap(ctx, name, credential, signal)
               : undefined,
           ),
@@ -190,41 +214,6 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     return owner;
   };
 
-  const persistSelection: PersistSelection = async (owner, providerId, accountName, isCurrent) => {
-    if (!isOwnerCurrent(owner) || !isCurrent() || owner.environmentAccount !== undefined || owner.environmentError) {
-      return false;
-    }
-    const provider = owner.providers.get(providerId);
-    if (!provider) return false;
-    if (providerId === "openai") {
-      const published = await sharedSelection.select(
-        accountName,
-        owner.signal,
-        () => isOwnerCurrent(owner) && isCurrent(),
-      );
-      if (!published || !isOwnerCurrent(owner) || !isCurrent()) return false;
-      openaiRequests?.cancel(owner.context, true);
-      provider.selectionRevision++;
-      return true;
-    }
-    let selections = owner.error
-      ? sessionProviders.reduce<ProviderAccountSelections>(
-          (current, provider) => setAccountSelection(current, provider.id, null),
-          cloneAccountSelections(Object.create(null) as ProviderAccountSelections),
-        )
-      : owner.selections;
-    selections = setAccountSelection(selections, providerId, accountName);
-    owner.sessionManager.appendCustomEntry(
-      ACCOUNT_SELECTION_ENTRY_TYPE,
-      createAccountSelectionEntryData(owner.sessionId, selections),
-    );
-    if (!isOwnerCurrent(owner) || !isCurrent()) return false;
-    owner.selections = selections;
-    provider.selectionRevision++;
-    owner.error = undefined;
-    return true;
-  };
-
   const staleResult = (providerId: AccountProviderId): EnsureActiveProviderAuthResult => ({
     status: "inactive",
     providerId,
@@ -244,13 +233,14 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       let selectionError = owner.environmentError ?? (owner.environmentAccount === undefined ? owner.error : undefined);
       let selectedAccount = owner.environmentAccount ?? owner.selections[providerId] ?? null;
       let sharedRevision: string | undefined;
-      if (providerId === "openai") {
+      if (isOpenAIPoolProvider(providerId)) {
         try {
-          if (hasEnvironmentSelection(owner))
+          if (hasEnvironmentSelection(owner)) {
             throw new Error("Shared OpenAI account selection requires PI_ACCOUNT to be unset.");
+          }
           const shared = await sharedSelection.ensure(signal);
           if (!current()) return replacement();
-          selectedAccount = shared.account;
+          selectedAccount = shared.account !== null && shared.provider === providerId ? shared.account : null;
           sharedRevision = shared.revision;
           selectionError = undefined;
         } catch (error) {
@@ -260,8 +250,8 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       let result = selectionError
         ? await coordinator.forceFailClosed(ctx, "unknown", new Error(selectionError))
         : await coordinator.ensureActive(ctx, store, selectedAccount, Date.now(), signal);
-      if (providerId === "openai" && sharedRevision && result.status !== "error" && current()) {
-        const latestShared = readSharedSelection(await store.readProviderAsync("openai", signal));
+      if (isOpenAIPoolProvider(providerId) && sharedRevision && result.status !== "error" && current()) {
+        const latestShared = readSharedSelection(await store.readAsync(signal));
         if (latestShared?.revision !== sharedRevision) return syncProvider(providerId, ctx, owner, ownerSignal, model);
       }
       let identity: string | undefined;
@@ -298,6 +288,50 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     };
     void task.then(clearPending, clearPending);
     return task;
+  };
+
+  const persistSelection: PersistSelection = async (owner, providerId, accountName, isCurrent) => {
+    if (!isOwnerCurrent(owner) || !isCurrent() || owner.environmentAccount !== undefined || owner.environmentError) {
+      return false;
+    }
+    const provider = owner.providers.get(providerId);
+    if (!provider) return false;
+    if (isOpenAIPoolProvider(providerId)) {
+      const published = await sharedSelection.select(
+        accountName === null ? null : { provider: providerId, account: accountName },
+        owner.signal,
+        () => isOwnerCurrent(owner) && isCurrent(),
+      );
+      if (!published || !isOwnerCurrent(owner) || !isCurrent()) return false;
+      openaiRequests?.cancel(owner.context, true);
+      for (const poolProvider of openaiPoolProviders) {
+        const state = owner.providers.get(poolProvider.id);
+        if (state) state.selectionRevision++;
+      }
+      const committedRevision = provider.selectionRevision;
+      for (const poolProvider of openaiPoolProviders) {
+        if (poolProvider.id === providerId) continue;
+        await syncProvider(poolProvider.id, owner.context, owner);
+        if (!isOwnerCurrent(owner) || provider.selectionRevision !== committedRevision) return false;
+      }
+      return true;
+    }
+    let selections = owner.error
+      ? sessionProviders.reduce<ProviderAccountSelections>(
+          (current, provider) => setAccountSelection(current, provider.id, null),
+          cloneAccountSelections(Object.create(null) as ProviderAccountSelections),
+        )
+      : owner.selections;
+    selections = setAccountSelection(selections, providerId, accountName);
+    owner.sessionManager.appendCustomEntry(
+      ACCOUNT_SELECTION_ENTRY_TYPE,
+      createAccountSelectionEntryData(owner.sessionId, selections),
+    );
+    if (!isOwnerCurrent(owner) || !isCurrent()) return false;
+    owner.selections = selections;
+    provider.selectionRevision++;
+    owner.error = undefined;
+    return true;
   };
 
   const startupProvider = (
@@ -382,45 +416,79 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     })();
   };
 
-  const openaiAdapter = adapters.get("openai");
-  if (openaiAdapter) {
+  if (openaiPoolProviders.length > 0) {
     openaiRequests = new OpenAIRequests(
       pi,
       store,
       recovery,
-      openaiAdapter,
+      adapters,
       async (ctx, signal, model) => {
         const owner = await ensureSessionOwner(ctx);
         for (let attempt = 0; attempt < 8; attempt++) {
           signal.throwIfAborted();
-          const result = await syncProvider("openai", ctx, owner, signal);
-          if (!isOwnerCurrent(owner) || result.status === "error")
+          const ensured = await sharedSelection.ensure(signal);
+          if (!isOwnerCurrent(owner)) throw new Error("Accounts session was replaced before request capture.");
+          const targetProvider: OpenAIPoolProviderId =
+            ensured.account !== null ? ensured.provider : (model.provider as OpenAIPoolProviderId);
+          if (!adapters.has(targetProvider)) {
+            throw new Error(`Shared OpenAI target provider "${targetProvider}" is unavailable.`);
+          }
+          const result = await syncProvider(targetProvider, ctx, owner, signal);
+          if (!isOwnerCurrent(owner) || result.status === "error") {
             throw new Error("Shared OpenAI account activation failed.");
-          const state = await store.readProviderAsync("openai", signal);
-          const selection = readSharedSelection(state);
+          }
+          for (const poolProvider of openaiPoolProviders) {
+            if (poolProvider.id === targetProvider) continue;
+            if (owner.providers.get(poolProvider.id)?.result?.status === "active") {
+              await syncProvider(poolProvider.id, ctx, owner, signal);
+              if (!isOwnerCurrent(owner)) throw new Error("Accounts session was replaced before request capture.");
+            }
+          }
+          const data = await store.readAsync(signal);
+          const selection = readSharedSelection(data);
           if (!selection) throw new Error("Shared OpenAI account selection is unavailable.");
-          if (selection.account !== (result.status === "active" ? result.accountName : null)) continue;
-          const credential =
-            selection.account === null ? undefined : getOwnCredential(state.accounts, selection.account);
-          if (selection.account !== null && !credential) throw new Error("Shared OpenAI account no longer exists.");
-          const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-          const latest = await store.readProviderAsync("openai", signal);
+          if (selection.revision !== ensured.revision) continue;
+          if (
+            selection.account !== (result.status === "active" ? result.accountName : null) ||
+            (selection.account !== null && selection.provider !== targetProvider)
+          ) {
+            continue;
+          }
+          const credential = selection.account === null ? undefined : getPoolCredential(data, selection);
+          if (selection.account !== null && !credential) {
+            throw new Error("Shared OpenAI account no longer exists.");
+          }
+          const targetModel =
+            targetProvider === model.provider ? model : ctx.modelRegistry.find(targetProvider, model.id);
+          if (!targetModel || !isNativePoolModel(targetModel, targetProvider)) {
+            throw new Error(
+              `${requireAdapter(adapters, targetProvider).displayName} account "${selection.account}" does not support model "${model.id}".`,
+            );
+          }
+          const auth = await ctx.modelRegistry.getApiKeyAndHeaders(targetModel);
+          const latest = await store.readAsync(signal);
           signal.throwIfAborted();
           if (!isOwnerCurrent(owner)) throw new Error("Accounts session was replaced before request capture.");
           if (readSharedSelection(latest)?.revision !== selection.revision) continue;
           if (
             credential &&
-            JSON.stringify(getOwnCredential(latest.accounts, selection.account as string)) !==
-              JSON.stringify(credential)
-          )
+            selection.account !== null &&
+            JSON.stringify(getPoolCredential(latest, selection)) !== JSON.stringify(credential)
+          ) {
             continue;
+          }
           if (
             !auth.ok ||
             auth.apiKey === RUNTIME_FAIL_CLOSED_API_KEY ||
             (credential && auth.apiKey !== (credential.type === "oauth" ? credential.access : credential.key))
-          )
+          ) {
             throw new Error("Shared OpenAI account authentication conflicts with the effective request.");
-          return { selection, credential, auth };
+          }
+          const targetStream =
+            targetProvider === model.provider
+              ? undefined
+              : owner.providers.get(targetProvider)?.coordinator.getBaseStream();
+          return { selection, credential, auth, targetProvider, targetModel, targetStream };
         }
         throw new Error("Shared OpenAI selection kept changing; no request was sent.");
       },
@@ -428,10 +496,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
         const owner = sessionOwners.get(ctx.sessionManager);
         return owner !== undefined && isOwnerCurrent(owner);
       },
-      () => {
-        const state = store.read().providers.openai;
-        return state ? readSharedSelection(state) : undefined;
-      },
+      () => readSharedSelection(store.read()),
       dependencies.probe,
     );
     openaiRequests.registerLifecycle();
@@ -497,10 +562,18 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
 
   pi.registerCommand(
     "accounts",
-    createAccountCommand(store, adapters, syncProvider, activateAccount, ensureSessionOwner, (owner) => ({
-      signal: owner.signal,
-      isCurrent: () => isOwnerCurrent(owner),
-    })),
+    createAccountCommand(
+      store,
+      adapters,
+      syncProvider,
+      activateAccount,
+      ensureSessionOwner,
+      openaiPoolProviders,
+      (owner) => ({
+        signal: owner.signal,
+        isCurrent: () => isOwnerCurrent(owner),
+      }),
+    ),
   );
 
   pi.on("session_start", (_event, ctx) => {
@@ -512,7 +585,20 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     const owner = await ensureSessionOwner(ctx);
     if (!isOwnerCurrent(owner)) return;
     const providerId = toProviderId(event.model.provider);
-    if (providerId) {
+    if (providerId && isOpenAIPoolProvider(providerId)) {
+      let currentResult: EnsureActiveProviderAuthResult | undefined;
+      for (const poolProvider of openaiPoolProviders) {
+        if (!isOwnerCurrent(owner)) return;
+        const result = await syncProvider(poolProvider.id, ctx, owner, undefined, event.model);
+        if (poolProvider.id === providerId) currentResult = result;
+      }
+      if (isOwnerCurrent(owner) && currentResult?.status === "error" && hasEnvironmentSelection(owner)) {
+        ctx.ui.notify(
+          `${requireAdapter(adapters, providerId).displayName} account selected by PI_ACCOUNT failed closed. Check that the account exists and its authentication is valid.`,
+          "error",
+        );
+      }
+    } else if (providerId) {
       const result = await syncProvider(providerId, ctx, owner, undefined, event.model);
       if (isOwnerCurrent(owner) && result.status === "error" && hasEnvironmentSelection(owner)) {
         ctx.ui.notify(
@@ -528,11 +614,17 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     const providerId = toProviderId(ctx.model?.provider);
     if (!providerId) return;
     const owner = sessionOwners.get(ctx.sessionManager);
-    const provider = owner?.providers.get(providerId);
+    if (!owner) return;
+    const targetIds: AccountProviderId[] = isOpenAIPoolProvider(providerId)
+      ? openaiPoolProviders.map((provider) => provider.id)
+      : [providerId];
     // Pi validates authentication before before_agent_start. Join pending activation
     // here so a first prompt can use a named account even without a built-in login.
-    if (owner && provider && (!provider.started || provider.pendingSync)) {
-      await waitForCurrentProvider(providerId, owner);
+    for (const id of targetIds) {
+      const provider = owner.providers.get(id);
+      if (provider && (!provider.started || provider.pendingSync)) {
+        await waitForCurrentProvider(id, owner);
+      }
     }
   });
 
@@ -546,22 +638,27 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     const providerId = toProviderId(ctx.model?.provider);
     if (!providerId) return;
     try {
-      const result = owner.providers.get(providerId)?.started
-        ? await syncProvider(providerId, ctx, owner)
-        : await startupProvider(providerId, ctx, owner);
-      if (!isOwnerCurrent(owner)) return;
-      const provider = owner.providers.get(providerId);
-      if (!provider) return;
-      const { coordinator } = provider;
-      if (result.status === "error") provider.abortTurn = true;
-      if (result.status === "active" && ctx.model && !coordinator.isModelAvailable(ctx.model.id)) {
-        provider.abortTurn = true;
-        ctx.ui.notify(
-          hasEnvironmentSelection(owner)
-            ? `${requireAdapter(adapters, providerId).displayName} model ${ctx.model.id} is not available to the account selected by PI_ACCOUNT.`
-            : `${requireAdapter(adapters, providerId).displayName} model ${ctx.model.id} is not available to account "${result.accountName}".`,
-          "error",
-        );
+      const targetIds: AccountProviderId[] = isOpenAIPoolProvider(providerId)
+        ? openaiPoolProviders.map((provider) => provider.id)
+        : [providerId];
+      for (const id of targetIds) {
+        const result = owner.providers.get(id)?.started
+          ? await syncProvider(id, ctx, owner)
+          : await startupProvider(id, ctx, owner);
+        if (!isOwnerCurrent(owner)) return;
+        const currentProvider = owner.providers.get(providerId);
+        const syncedProvider = owner.providers.get(id);
+        if (!currentProvider || !syncedProvider) return;
+        if (result.status === "error") currentProvider.abortTurn = true;
+        if (result.status === "active" && ctx.model && !syncedProvider.coordinator.isModelAvailable(ctx.model.id)) {
+          currentProvider.abortTurn = true;
+          ctx.ui.notify(
+            hasEnvironmentSelection(owner)
+              ? `${requireAdapter(adapters, id).displayName} model ${ctx.model.id} is not available to the account selected by PI_ACCOUNT.`
+              : `${requireAdapter(adapters, id).displayName} model ${ctx.model.id} is not available to account "${result.accountName}".`,
+            "error",
+          );
+        }
       }
     } catch (error) {
       const provider = owner.providers.get(providerId);
@@ -599,6 +696,7 @@ function createAccountCommand(
   syncProvider: SyncProvider,
   activateAccount: ActivateAccount,
   ensureSessionOwner: (ctx: ExtensionContext) => Promise<SessionSelectionOwner>,
+  openaiPoolProviders: readonly AccountProviderAdapter[],
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
@@ -620,7 +718,18 @@ function createAccountCommand(
           switch: (adapter, name, signal, isCurrent) =>
             switchAccount(ctx, adapter, name, signal, activateAccount, owner, isCurrent),
           remove: (adapter, name, signal, isCurrent) =>
-            removeAccount(ctx, store, adapter, name, signal, syncProvider, activateAccount, owner, isCurrent),
+            removeAccount(
+              ctx,
+              store,
+              adapter,
+              name,
+              signal,
+              syncProvider,
+              activateAccount,
+              owner,
+              isCurrent,
+              openaiPoolProviders,
+            ),
         },
         menuOwner,
       );
@@ -673,7 +782,7 @@ async function loginAccount(
       credential = normalizeStoredCredential(await loginWithOAuthUI(ctx, adapter, signal), parsed.name);
     }
     if (!isCurrent()) return;
-    if (adapter.id === "openai") credential = { ...credential, piAccountsGeneration: randomUUID() };
+    if (isOpenAIPoolProvider(adapter.id)) credential = { ...credential, piAccountsGeneration: randomUUID() };
     await store.updateProvider(adapter.id, (state) =>
       isCurrent()
         ? {
@@ -763,6 +872,7 @@ async function removeAccount(
   activateAccount: ActivateAccount,
   session: SessionSelectionOwner,
   isCurrent: () => boolean,
+  openaiPoolProviders: readonly AccountProviderAdapter[],
 ): Promise<void> {
   if (!isCurrent()) return;
   const parsed = parseAccountName(nameArg);
@@ -770,19 +880,50 @@ async function removeAccount(
   let removed = false;
   let removedSharedSelection = false;
   try {
-    await store.updateProvider(adapter.id, (state) => {
-      if (!isCurrent() || !getOwnCredential(state.accounts, parsed.name)) return state;
-      removed = true;
-      removedSharedSelection = adapter.id === "openai" && readSharedSelection(state)?.account === parsed.name;
-      const accounts = defineOwnMap(state.accounts);
-      delete accounts[parsed.name];
-      return {
-        ...state,
-        active: state.active === parsed.name ? undefined : state.active,
-        accounts,
-        ...(removedSharedSelection ? { sharedSelection: { account: null, revision: randomUUID() } } : {}),
-      };
-    });
+    if (isOpenAIPoolProvider(adapter.id)) {
+      await store.updateAsync(async (data) => {
+        const state = data.providers[adapter.id];
+        if (!isCurrent() || !state || !getOwnCredential(state.accounts, parsed.name)) return data;
+        removed = true;
+        const shared = readSharedSelection(data);
+        removedSharedSelection =
+          shared !== undefined &&
+          shared.account !== null &&
+          shared.provider === adapter.id &&
+          shared.account === parsed.name;
+        const accounts = defineOwnMap(state.accounts);
+        delete accounts[parsed.name];
+        const nextProviderState: ProviderAccountsData = {
+          ...state,
+          active: state.active === parsed.name ? undefined : state.active,
+          accounts,
+        };
+        delete nextProviderState.sharedSelection;
+        let providers = defineOwn(data.providers, adapter.id, nextProviderState);
+        if (providers.openai && Object.hasOwn(providers.openai, "sharedSelection")) {
+          const cleanedOpenAI = { ...providers.openai };
+          delete cleanedOpenAI.sharedSelection;
+          providers = defineOwn(providers, "openai", cleanedOpenAI);
+        }
+        return {
+          ...data,
+          providers,
+          ...(removedSharedSelection ? { sharedSelection: { account: null, revision: randomUUID() } } : {}),
+        };
+      });
+    } else {
+      await store.updateProvider(adapter.id, (state) => {
+        if (!isCurrent() || !getOwnCredential(state.accounts, parsed.name)) return state;
+        removed = true;
+        const accounts = defineOwnMap(state.accounts);
+        delete accounts[parsed.name];
+        return {
+          ...state,
+          active: state.active === parsed.name ? undefined : state.active,
+          accounts,
+        };
+      });
+    }
   } catch {
     if (isCurrent()) ctx.ui.notify("Could not remove the account. Check account storage and try again.", "error");
     return;
@@ -808,37 +949,51 @@ async function removeAccount(
     }
     return;
   }
-  const removedSelection =
-    adapter.id === "openai" ? removedSharedSelection : !session.error && session.selections[adapter.id] === parsed.name;
+  const removedSelection = isOpenAIPoolProvider(adapter.id)
+    ? removedSharedSelection
+    : !session.error && session.selections[adapter.id] === parsed.name;
   if (removedSelection) {
-    // OpenAI deletion already atomically replaced its shared selection under the store lock.
+    // OpenAI pool deletion already atomically replaced its shared selection under the store lock.
     // Reconcile that selection instead of publishing over another process's newer choice.
-    const result =
-      adapter.id === "openai"
-        ? await syncProvider(adapter.id, ctx, session, signal)
-        : await activateAccount({
-            session: session.sessionManager,
-            provider: adapter.id,
-            account: null,
-            signal,
-            isCurrent,
-          });
-    if (result.status === "error" && result.code === "store_unavailable") {
-      await syncProvider(adapter.id, ctx, session, signal);
-      if (isCurrent())
+    if (isOpenAIPoolProvider(adapter.id)) {
+      let failedResult: EnsureActiveProviderAuthResult | undefined;
+      for (const poolProvider of openaiPoolProviders) {
+        const result = await syncProvider(poolProvider.id, ctx, session, signal);
+        if (!isCurrent()) return;
+        if (result.status === "error") failedResult ??= result;
+      }
+      if (failedResult?.status === "error") {
         ctx.ui.notify(
-          `Removed ${adapter.displayName} account "${parsed.name}", but this session could not save its default selection and will fail closed: ${result.message}`,
+          `Removed ${adapter.displayName} account "${parsed.name}", but default auth restoration failed closed: ${failedResult.message}`,
           "error",
         );
-      return;
-    }
-    if (!isCurrent()) return;
-    if (result.status === "error") {
-      ctx.ui.notify(
-        `Removed ${adapter.displayName} account "${parsed.name}", but default auth restoration failed closed: ${result.message}`,
-        "error",
-      );
-      return;
+        return;
+      }
+    } else {
+      const result = await activateAccount({
+        session: session.sessionManager,
+        provider: adapter.id,
+        account: null,
+        signal,
+        isCurrent,
+      });
+      if (result.status === "error" && result.code === "store_unavailable") {
+        await syncProvider(adapter.id, ctx, session, signal);
+        if (isCurrent())
+          ctx.ui.notify(
+            `Removed ${adapter.displayName} account "${parsed.name}", but this session could not save its default selection and will fail closed: ${result.message}`,
+            "error",
+          );
+        return;
+      }
+      if (!isCurrent()) return;
+      if (result.status === "error") {
+        ctx.ui.notify(
+          `Removed ${adapter.displayName} account "${parsed.name}", but default auth restoration failed closed: ${result.message}`,
+          "error",
+        );
+        return;
+      }
     }
   }
   ctx.ui.notify(`Removed ${adapter.displayName} account "${parsed.name}".`, "info");
@@ -921,7 +1076,13 @@ function updateStatus(
   fromEnvironment = false,
 ): void {
   const providerId = toProviderId(model?.provider);
-  const result = providerId ? providers.get(providerId)?.result : undefined;
+  if (!providerId) {
+    setStatus(ctx, undefined);
+    return;
+  }
+  const result = isOpenAIPoolProvider(providerId)
+    ? resolveOpenAIPoolStatusResult(providers, providerId)
+    : providers.get(providerId)?.result;
   if (!result || result.status === "inactive") {
     setStatus(ctx, undefined);
     return;
@@ -931,6 +1092,26 @@ function updateStatus(
     return;
   }
   setStatus(ctx, fromEnvironment ? "account:PI_ACCOUNT auth error" : `account:${result.accountName} auth error`);
+}
+
+function resolveOpenAIPoolStatusResult(
+  providers: ReadonlyMap<AccountProviderId, ProviderSessionState>,
+  currentProviderId: OpenAIPoolProviderId,
+): EnsureActiveProviderAuthResult | undefined {
+  let errorResult: EnsureActiveProviderAuthResult | undefined;
+  for (const id of OPENAI_POOL_PROVIDERS) {
+    const result = providers.get(id)?.result;
+    if (result?.status === "error") {
+      if (id === currentProviderId) return result;
+      errorResult ??= result;
+    }
+  }
+  if (errorResult) return errorResult;
+  for (const id of OPENAI_POOL_PROVIDERS) {
+    const result = providers.get(id)?.result;
+    if (result?.status === "active") return result;
+  }
+  return providers.get(currentProviderId)?.result;
 }
 
 function hasEnvironmentSelection(owner: SessionSelectionOwner): boolean {

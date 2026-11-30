@@ -189,7 +189,7 @@ test("RPC API key manager adds, confirms replacement, removes, and cancels witho
   const store = new AccountStore(new InMemoryAccountStorageBackend());
   const mock = createMockPi();
   const providers = createBuiltinProviderAdapters().filter((provider) =>
-    ["openai", "openai-codex"].includes(provider.id),
+    ["openai", "openai-codex", "anthropic"].includes(provider.id),
   );
   accountsExtension(mock.pi, { store, providers });
   const sessionManager = SessionManager.inMemory(process.cwd());
@@ -204,7 +204,7 @@ test("RPC API key manager adds, confirms replacement, removes, and cancels witho
       modelRegistry: registry,
       select: async (title: string, options: string[]) => {
         if (title.startsWith("Default accounts for new sessions")) {
-          assert.deepEqual(options, ["OpenAI Codex"]);
+          assert.deepEqual(options, ["Anthropic"]);
         }
         const choice = choices.shift();
         if (choice) assert.ok(options.includes(choice), `Missing ${choice}`);

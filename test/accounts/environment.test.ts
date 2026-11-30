@@ -30,11 +30,17 @@ test("PI_ACCOUNT overrides each supported provider without persisting the overri
       version: 1,
       providers: {
         anthropic: { active: "personal", accounts: { personal: credential("personal"), work: credential("work") } },
+        openrouter: { accounts: { work: credential("openrouter-work") } },
         "openai-codex": { accounts: { work: credential("codex-work") } },
         "github-copilot": { active: "personal", accounts: { personal: credential("copilot-personal") } },
       },
     });
-    const providers = [fakeProvider("anthropic"), fakeProvider("openai-codex"), fakeProvider("github-copilot")];
+    const providers = [
+      fakeProvider("anthropic"),
+      fakeProvider("openrouter"),
+      fakeProvider("openai-codex"),
+      fakeProvider("github-copilot"),
+    ];
     const mock = createMockPi();
     accountsExtension(mock.pi, { store, providers });
     const { keys, registry } = runtimeHarness(mock);
@@ -49,8 +55,10 @@ test("PI_ACCOUNT overrides each supported provider without persisting the overri
     await startSessionAndWaitForCurrentProvider(mock, ctx);
     assert.equal(keys.get("anthropic"), "access-work");
     assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:PI_ACCOUNT");
+    await mock.events.get("model_select")?.[0]?.({ model: { provider: "openrouter", id: "openrouter-model" } }, ctx);
+    assert.equal(keys.get("openrouter"), "access-openrouter-work");
     await mock.events.get("model_select")?.[0]?.({ model: { provider: "openai-codex", id: "codex" } }, ctx);
-    assert.equal(keys.get("openai-codex"), "access-codex-work");
+    assert.equal(keys.get("openai-codex"), FAIL_CLOSED_API_KEY);
     await mock.events.get("model_select")?.[0]?.({ model: { provider: "github-copilot", id: "allowed" } }, ctx);
     assert.equal(keys.get("github-copilot"), FAIL_CLOSED_API_KEY);
     assert.equal(
@@ -60,7 +68,7 @@ test("PI_ACCOUNT overrides each supported provider without persisting the overri
     assert.equal((await store.readProviderAsync("anthropic")).active, "personal");
     assert.equal((await store.readProviderAsync("github-copilot")).active, "personal");
     assert.equal(latestSessionSelections(sessionManager).anthropic, "personal");
-    assert.equal(latestSessionSelections(sessionManager)["openai-codex"], null);
+    assert.equal(latestSessionSelections(sessionManager).openrouter, null);
     await mock.events.get("session_shutdown")?.[0]?.({}, ctx);
 
     delete process.env.PI_ACCOUNT;

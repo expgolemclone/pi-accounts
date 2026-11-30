@@ -250,8 +250,8 @@ test("an expired candidate that cannot refresh is skipped before the real contin
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (...args) => {
-      probes.push(args[4]);
-      return args[4] === "b" ? probeAccount(...args) : "pong";
+      probes.push(args[4].account);
+      return args[4].account === "b" ? probeAccount(...args) : "pong";
     },
     undefined,
     ["a", "b", "c"],
@@ -292,7 +292,7 @@ test("manual shared switch is adopted by a nested request without reload or anot
   );
   await use(h, async ({ session, selection, runtime }) => {
     await session.prompt("first");
-    await selection.select("b");
+    await selection.select({ provider: "openai", account: "b" });
     const model = runtime.getModel("openai", "gpt-4o");
     assert.ok(model);
     const result = await runtime.completeSimple(model, {
@@ -324,7 +324,7 @@ test("tool continuation adopts a shared manual switch and preserves the complete
         description: "Offline fixture",
         parameters: { type: "object", properties: {} },
         execute: async () => {
-          await selection.select("b");
+          await selection.select({ provider: "openai", account: "b" });
           return { content: [{ type: "text", text: "COMPLETED_TOOL_RESULT" }], details: {} };
         },
       });
@@ -351,7 +351,7 @@ test("native manual compaction reconciles the shared identity without reload", a
   );
   await use(h, async ({ session, selection }) => {
     await session.prompt("first offline turn");
-    await selection.select("b");
+    await selection.select({ provider: "openai", account: "b" });
     const result = await session.compact();
     assert.match(result.summary, /offline summary$/);
     assert.deepEqual(keys, ["Bearer offline-a", "Bearer offline-b"]);
@@ -461,7 +461,7 @@ test("an unconfigured explicit built-in login does not prevent adopting a later 
     });
     assert.equal(unavailable.stopReason, "error");
     assert.deepEqual(keys, []);
-    await selection.select("b");
+    await selection.select({ provider: "openai", account: "b" });
     await session.prompt("adopt later selection");
     assert.deepEqual(keys, ["Bearer offline-b"]);
     assert.equal(session.getLastAssistantText(), "adopted");
@@ -598,7 +598,7 @@ test.each([
     await session.prompt("original request");
     assert.equal((await selection.ensure()).account, "b");
     available = true;
-    await selection.select("a");
+    await selection.select({ provider: "openai", account: "a" });
     await session.prompt("manual retry");
     assert.deepEqual(keys, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-a"]);
     assert.equal(probes, 1);
@@ -670,8 +670,8 @@ test.each([
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (_store, _adapter, _ctx, _model, name) => {
-      probes.push(name);
-      return name === limitedProbe ? "quota" : "pong";
+      probes.push(name.account);
+      return name.account === limitedProbe ? "quota" : "pong";
     },
     undefined,
     ["a", "b", "c"],
@@ -712,7 +712,7 @@ test.each([false, true])(
         return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
       },
       async (_store, _adapter, _ctx, _model, name) => {
-        probes.push(name);
+        probes.push(name.account);
         return "pong";
       },
       (pi) => {
@@ -739,7 +739,7 @@ test.each([false, true])(
           const ready = await recovery.recover(
             await h.selection.ensure(),
             async (name) => {
-              probes.push(name);
+              probes.push(name.account);
               return "pong";
             },
             ctx.signal ?? new AbortController().signal,
@@ -775,7 +775,7 @@ test("a successful real tool response ends the sweep before another quota in the
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (_store, _adapter, _ctx, _model, name) => {
-      probes.push(name);
+      probes.push(name.account);
       return "pong";
     },
     (pi) => {
@@ -809,13 +809,13 @@ test("an account used earlier in the session remains eligible for a later quota 
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (_store, _adapter, _ctx, _model, name) => {
-      probes.push(name);
+      probes.push(name.account);
       return "pong";
     },
   );
   await use(h, async ({ session, selection }) => {
     await session.prompt("use a normally");
-    await selection.select("b");
+    await selection.select({ provider: "openai", account: "b" });
     await session.prompt("a is still eligible");
     assert.deepEqual(requests, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-a"]);
     assert.deepEqual(probes, ["a"]);
@@ -870,8 +870,8 @@ test("Escape during a later candidate stops the sweep and new input can reuse ea
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (_store, _adapter, _ctx, _model, name, _credential, signal) => {
-      probes.push(name);
-      if (!retrying && name === "c") {
+      probes.push(name.account);
+      if (!retrying && name.account === "c") {
         entered();
         await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       }
@@ -909,7 +909,7 @@ test("a settled non-quota failure discards the sweep before an independent idle 
       return new Response(JSON.stringify({ error: { message: "server unavailable" } }), { status: 503 });
     },
     async (_store, _adapter, _ctx, _model, name) => {
-      probes.push(name);
+      probes.push(name.account);
       return "pong";
     },
     undefined,
@@ -980,7 +980,7 @@ test("a manual shared selection wins while the representative is verifying", asy
   await use(h, async ({ session, manager, selection }) => {
     const run = session.prompt("manual selection during verification");
     await started;
-    const manual = await selection.select("b");
+    const manual = await selection.select({ provider: "openai", account: "b" });
     await run;
     assert.equal(requests, 1);
     assert.deepEqual(await selection.ensure(), manual);

@@ -1,10 +1,12 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, ResourceLoader } from "@earendil-works/pi-coding-agent";
-import { captureQuotaEvidence, isOpenAIQuotaError } from "../quota-errors.js";
+import { captureQuotaEvidence, isPoolQuotaError } from "../quota-errors.js";
 import type { QuotaFailureReason } from "../quota-failure.js";
+import type { OpenAIPoolProviderId } from "../shared-selection.js";
 import type { ProbeInput, ProbeReply } from "./probe-protocol.js";
 
 export const workerModuleURL = import.meta.url;
+const PROBE_API_KEY_BRIDGE = "pi-accounts-probe-bridge";
 
 // Only the owned child calls this entrypoint. Importing its URL in the parent has no side effects.
 export function startProbeWorker(): void {
@@ -14,31 +16,38 @@ export function startProbeWorker(): void {
     let status: number | undefined;
     let result: ProbeReply;
     try {
+      const providerId: OpenAIPoolProviderId = input.model.provider === "openai-codex" ? "openai-codex" : "openai";
       const sdk: typeof import("@earendil-works/pi-coding-agent") = await import(input.sdk);
       const ai: typeof import("@earendil-works/pi-ai") = await import(input.ai);
       const evidence = captureQuotaEvidence(async (...args) => {
         const response = await fetch(...args);
         status = response.status;
         return response;
-      });
+      }, providerId);
       const runtime = await sdk.ModelRuntime.create({
         credentials: new ai.InMemoryCredentialStore(),
         modelsStore: new ai.InMemoryModelsStore(),
         modelsPath: null,
         refreshOnCreate: false,
       });
-      const native = runtime.getProvider("openai");
-      if (!native) throw new Error("Native OpenAI provider unavailable");
-      runtime.registerProvider("openai", {
-        api: "openai-responses",
+      const native = runtime.getProvider(providerId);
+      if (!native) throw new Error(`Native ${providerId} provider unavailable`);
+      runtime.registerProvider(providerId, {
+        api: providerId === "openai-codex" ? "openai-codex-responses" : "openai-responses",
+        ...(providerId === "openai-codex" ? { apiKey: PROBE_API_KEY_BRIDGE } : {}),
         streamSimple: (model, context, options) =>
           native.streamSimple(model, context, {
             ...options,
+            ...(providerId === "openai-codex" ? { transport: "sse" as const } : {}),
             maxRetries: 0,
             fetch: evidence.fetch,
+            onProviderStreamEvent: async (event, targetModel) => {
+              evidence.observeStreamEvent(event);
+              await options?.onProviderStreamEvent?.(event, targetModel);
+            },
           }),
       });
-      await runtime.setRuntimeApiKey("openai", input.auth.apiKey);
+      await runtime.setRuntimeApiKey(providerId, input.auth.apiKey);
       const resolved = await runtime.getAuth(input.model);
       failure = "authentication";
       if (resolved?.auth.apiKey !== input.auth.apiKey) throw new Error("Probe auth conflict");
@@ -93,7 +102,7 @@ export function startProbeWorker(): void {
         result = { kind: "pong" };
       } else if (terminal.stopReason === "error") {
         result =
-          (evidence.limited() ?? isOpenAIQuotaError(terminal.errorMessage))
+          (evidence.limited() ?? isPoolQuotaError(terminal.errorMessage, providerId))
             ? { kind: "quota" }
             : {
                 kind: "failed",

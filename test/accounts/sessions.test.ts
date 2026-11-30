@@ -180,7 +180,7 @@ test("provider accounts activate independently and default clears only one provi
   await store.write({
     version: 1,
     providers: {
-      "openai-codex": { active: "personal", accounts: { personal: credential("codex") } },
+      "github-copilot": { active: "personal", accounts: { personal: credential("copilot") } },
       anthropic: { active: "work", accounts: { work: credential("claude") } },
     },
   });
@@ -199,17 +199,17 @@ test("provider accounts activate independently and default clears only one provi
   );
 
   await startSessionAndWaitForCurrentProvider(mock, ctx);
-  await waitForTest(() => keys.get("openai-codex") === "access-codex");
+  await waitForTest(() => keys.get("github-copilot") === "access-copilot");
   assert.equal(keys.get("anthropic"), "access-claude");
 
   await mock.commands.get("accounts")?.handler("ignored", ctx);
   const data = await store.readAsync();
   assert.equal(data.providers.anthropic?.active, "work");
-  assert.equal(data.providers["openai-codex"]?.active, "personal");
+  assert.equal(data.providers["github-copilot"]?.active, "personal");
   assert.equal(latestSessionSelections(sessionManager).anthropic, null);
-  assert.equal(latestSessionSelections(sessionManager)["openai-codex"], "personal");
+  assert.equal(latestSessionSelections(sessionManager)["github-copilot"], "personal");
   assert.equal(keys.has("anthropic"), false);
-  assert.equal(keys.get("openai-codex"), "access-codex");
+  assert.equal(keys.get("github-copilot"), "access-copilot");
   assert.match(notifications.at(-1)?.message ?? "", /default Pi Anthropic login/);
 });
 
@@ -457,13 +457,13 @@ test("restored sessions seed newly supported providers from the compatibility de
     version: 1,
     providers: {
       anthropic: { active: "work", accounts: { work: credential("work") } },
-      "openai-codex": { active: "codex", accounts: { codex: credential("codex") } },
+      openrouter: { active: "router", accounts: { router: credential("router") } },
     },
   });
   const mock = createMockPi();
   accountsExtension(mock.pi, {
     store,
-    providers: [fakeProvider("openai-codex"), fakeProvider("anthropic"), fakeProvider("github-copilot")],
+    providers: [fakeProvider("openrouter"), fakeProvider("anthropic"), fakeProvider("github-copilot")],
   });
   const sessionManager = SessionManager.inMemory(process.cwd(), { id: randomUUID() });
   sessionManager.appendCustomEntry(ACCOUNT_SELECTION_ENTRY_TYPE, {
@@ -473,16 +473,16 @@ test("restored sessions seed newly supported providers from the compatibility de
   });
   const { keys, registry } = runtimeHarness(mock);
   const { ctx } = createMockContext({
-    model: { provider: "openai-codex", id: "codex" },
+    model: { provider: "openrouter", id: "openrouter-model" },
     modelRegistry: registry,
     sessionManager,
   });
   await startSessionAndWaitForCurrentProvider(mock, ctx);
 
   assert.equal(keys.has("anthropic"), false);
-  assert.equal(keys.get("openai-codex"), "access-codex");
+  assert.equal(keys.get("openrouter"), "access-router");
   assert.equal(latestSessionSelections(sessionManager).anthropic, null);
-  assert.equal(latestSessionSelections(sessionManager)["openai-codex"], "codex");
+  assert.equal(latestSessionSelections(sessionManager).openrouter, "router");
   assert.equal(latestSessionSelections(sessionManager)["github-copilot"], null);
 });
 
@@ -672,7 +672,7 @@ test("credential mutation failure leaves the session selection and runtime uncha
     modelRegistry: registry,
     sessionManager,
   });
-  await mock.events.get("session_start")?.[0]?.({}, context.ctx);
+  await startSessionAndWaitForCurrentProvider(mock, context.ctx);
   store.updateProvider = async () => {
     throw new Error("credential disk unavailable: private-refresh\u001b[31m");
   };
@@ -1220,7 +1220,7 @@ test("Codex connections invalidate only when the applied account identity change
       modelRegistry: registry,
       sessionManager,
     },
-    { selections: ["Switch OpenAI Codex account", "default"] },
+    { selections: ["Switch OpenAI account", "default"] },
   ).ctx;
   await mock.commands.get("accounts")?.handler("ignored", switchContext);
   assert.deepEqual(invalidations, ["test-session", "test-session"]);
@@ -1693,7 +1693,7 @@ test("an overlapping account switch reports when its requested account was super
       modelRegistry: registry,
       sessionManager,
     },
-    { selections: ["Switch OpenAI Codex account", "alpha"] },
+    { selections: ["Switch OpenAI account", "alpha (Codex)"] },
   );
   const newerContext = createInteractiveAccountContext(
     {
@@ -1701,7 +1701,7 @@ test("an overlapping account switch reports when its requested account was super
       modelRegistry: registry,
       sessionManager,
     },
-    { selections: ["Switch OpenAI Codex account", "beta"] },
+    { selections: ["Switch OpenAI account", "beta (Codex)"] },
   );
 
   const older = mock.commands.get("accounts")?.handler("ignored", olderContext.ctx);
@@ -1710,7 +1710,6 @@ test("an overlapping account switch reports when its requested account was super
   releaseAlpha?.();
   await older;
 
-  assert.equal((await store.readProviderAsync("openai-codex")).active, undefined);
-  assert.equal(latestSessionSelections(sessionManager)["openai-codex"], "beta");
+  assert.equal((await store.readProviderAsync("openai-codex")).active, "beta");
   assert.match(olderContext.notifications.at(-1)?.message ?? "", /alpha.*superseded/);
 });

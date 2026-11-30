@@ -15,6 +15,7 @@ import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-
 import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
 import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential-source.js";
 import type { StreamWrapper } from "./quota-tracking.js";
+import { isOpenAIPoolProvider } from "./shared-selection.js";
 
 export const RUNTIME_FAIL_CLOSED_API_KEY = "pi-accounts-auth-failed";
 const RUNTIME_HEADER_AUTH_SELECTOR = "pi-accounts-header-auth";
@@ -95,7 +96,7 @@ export async function refreshAccountCredential<T extends ProviderAccountState>(
   const refreshed = await resolveProviderOAuth(provider, ctx).refresh(current, signal);
   signal.throwIfAborted();
   const credential =
-    provider.id === "openai" && current.piAccountsGeneration
+    isOpenAIPoolProvider(provider.id) && current.piAccountsGeneration
       ? { ...refreshed, piAccountsGeneration: current.piAccountsGeneration }
       : refreshed;
   return { ...state, accounts: defineOwn(state.accounts, name, credential) };
@@ -381,6 +382,10 @@ export class RuntimeAuthCoordinator {
 
   isModelAvailable(modelId: string): boolean {
     return !this.availableModelIds || this.availableModelIds.has(modelId);
+  }
+
+  getBaseStream(): RuntimeProviderConfig["streamSimple"] {
+    return this.overlay.getBaseStream();
   }
 
   getAppliedAuthIdentity(ctx: ExtensionContext, result: EnsureActiveProviderAuthResult): string {
@@ -700,7 +705,7 @@ class RuntimeProviderOverlay {
       );
     }
     if (!this.owned) {
-      this.previous = current;
+      this.previous = stripStartupPlaceholder(current, this.fallbackApiKey).registration;
       this.baseModels = [
         ...readProviderModels(ctx, this.provider.id),
         ...ctx.modelRegistry.getModelsOfType("image", this.provider.id),
@@ -708,11 +713,13 @@ class RuntimeProviderOverlay {
       ];
       const provider = wrapStream ? ctx.modelRegistry.getProvider(this.provider.id) : undefined;
       this.baseStream =
-        (current?.kind === "config" ? current.config.streamSimple : undefined) ?? provider?.streamSimple.bind(provider);
+        (this.previous?.kind === "config" ? this.previous.config.streamSimple : undefined) ??
+        provider?.streamSimple.bind(provider);
     }
 
     let next: RuntimeProviderRegistration;
     if (this.previous?.kind === "native") {
+      this.baseStream ??= this.previous.provider.streamSimple.bind(this.previous.provider);
       next = {
         kind: "native",
         provider: this.buildNativeProvider(this.previous.provider, auth, availableModelIds, wrapStream),
@@ -724,8 +731,10 @@ class RuntimeProviderOverlay {
           const provider = ctx.modelRegistry.getProvider(this.provider.id);
           this.baseStream = provider?.streamSimple.bind(provider);
         }
-        if (!this.baseStream) throw new Error("OpenAI inference stream is unavailable for request synchronization.");
-        config.api ??= "openai-responses";
+        if (!this.baseStream) {
+          throw new Error(`${this.provider.displayName} inference stream is unavailable for request synchronization.`);
+        }
+        config.api ??= this.provider.id === "openai-codex" ? "openai-codex-responses" : "openai-responses";
         config.streamSimple = wrapStream(this.baseStream);
       }
       next = { kind: "config", config };
@@ -736,9 +745,20 @@ class RuntimeProviderOverlay {
     return true;
   }
 
+  getBaseStream(): RuntimeProviderConfig["streamSimple"] {
+    return this.baseStream;
+  }
+
   remove(ctx: ExtensionContext, generation: number): void {
-    if (generation !== this.generation || !this.owned) return;
+    if (generation !== this.generation) return;
     const current = readProviderRegistration(ctx, this.provider.id);
+    if (!this.owned) {
+      const stripped = stripStartupPlaceholder(current, this.fallbackApiKey);
+      if (stripped.changed) {
+        replaceProviderRegistration(ctx, this.provider.id, current, stripped.registration);
+      }
+      return;
+    }
     if (!sameProviderRegistration(current, this.applied)) {
       this.reset();
       return;
@@ -1089,6 +1109,21 @@ function replaceProviderRegistration(
     register(previous);
     throw error;
   }
+}
+
+function stripStartupPlaceholder(
+  registration: RuntimeProviderRegistration | undefined,
+  fallbackApiKey: string,
+): { changed: boolean; registration: RuntimeProviderRegistration | undefined } {
+  if (registration?.kind !== "config" || registration.config.apiKey !== fallbackApiKey) {
+    return { changed: false, registration };
+  }
+  const rest = { ...registration.config };
+  delete rest.apiKey;
+  return {
+    changed: true,
+    registration: Object.keys(rest).length > 0 ? { kind: "config", config: rest } : undefined,
+  };
 }
 
 function sameProviderRegistration(
