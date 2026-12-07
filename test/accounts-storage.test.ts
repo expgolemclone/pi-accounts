@@ -343,6 +343,24 @@ test("sync missing account reads wait on an existing default lock", async () => 
       (error: unknown) => error instanceof Error && "code" in error && error.code === "ELOCKED",
     );
     assert.equal(entered, false);
+    const snapshot = backend.readSnapshot((current) => current);
+    assert.equal(snapshot, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readSnapshot reads committed contents without blocking on a held write lock", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-accounts-store-snapshot-"));
+  const file = join(dir, ACCOUNTS_FILE);
+  try {
+    const backend = new FileAccountStorageBackend(file, { syncLockTimeoutMs: 20 });
+    backend.withLock(() => ({ result: undefined, next: "committed" }));
+    await mkdir(`${file}.lock`);
+    assert.equal(
+      backend.readSnapshot((current) => current),
+      "committed",
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

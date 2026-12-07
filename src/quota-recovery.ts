@@ -7,13 +7,12 @@ import { QuotaRecoveryError } from "./quota-failure.js";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
-  listOpenAIPoolAccounts,
   type OpenAIPoolCandidate,
   type OpenAISelection,
+  orderOpenAIPoolCandidates,
   poolCandidateKey,
   readSharedSelection,
   type SharedSelection,
-  samePoolCandidate,
 } from "./shared-selection.js";
 import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.js";
 
@@ -36,6 +35,14 @@ export type CandidateProbe = (
   signal: AbortSignal,
 ) => Promise<"pong" | "quota" | "unsupported">;
 const ROUND_TIMEOUT_MS = 180_000;
+const SKIPPABLE_CANDIDATE_REASONS = new Set([
+  "credential",
+  "authentication",
+  "provider",
+  "reply",
+  "transport",
+  "inference_timeout",
+]);
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
   message: "A newer OpenAI recovery round superseded this failure. No automatic retry was scheduled.",
@@ -164,14 +171,7 @@ export class QuotaRecovery {
           next: `${JSON.stringify(data, null, 2)}\n`,
         };
       }
-      const remaining = advance
-        ? existing.remaining
-        : listOpenAIPoolAccounts(accountsData)
-            .filter(
-              ({ provider, account, credential }) =>
-                credential.type === "oauth" && !samePoolCandidate({ provider, account }, failed),
-            )
-            .map(({ provider, account }) => ({ provider, account }));
+      const remaining = advance ? existing.remaining : orderOpenAIPoolCandidates(accountsData, failed);
       const created: Round = {
         owner: advance ? existing.owner : owner,
         revision: failed.revision,
@@ -284,9 +284,8 @@ export class QuotaRecovery {
         outcome = await probe(candidate, credential, probeSignal);
       } catch (error) {
         probeSignal.throwIfAborted();
-        // A broken login belongs to this candidate, not to the whole sweep.
-        if (error instanceof QuotaRecoveryError && (error.reason === "credential" || error.reason === "authentication"))
-          continue;
+        // Candidate-scoped failures must not block probing the remaining healthy accounts.
+        if (error instanceof QuotaRecoveryError && SKIPPABLE_CANDIDATE_REASONS.has(error.reason)) continue;
         throw error;
       } finally {
         watchController.abort();

@@ -73,13 +73,20 @@ export type StorageLockResult<T> = {
   next?: string;
 };
 
+export type StorageLockOptions = {
+  /** Once the file lock is acquired, ignore caller cancellation so rotated tokens are never discarded. */
+  commitAfterLock?: boolean;
+};
+
 export interface AccountStorageBackend {
   read<T>(reader: (current: string | undefined) => T): T;
+  readSnapshot?<T>(reader: (current: string | undefined) => T): T;
   readAsync<T>(reader: (current: string | undefined) => Promise<T>, signal?: AbortSignal): Promise<T>;
   withLock<T>(mutator: (current: string | undefined) => StorageLockResult<T>): T;
   withLockAsync<T>(
     mutator: (current: string | undefined) => Promise<StorageLockResult<T>>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<T>;
 }
 
@@ -98,6 +105,10 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
     } finally {
       release?.();
     }
+  }
+
+  readSnapshot<T>(reader: (current: string | undefined) => T): T {
+    return reader(readPrivateRegularFileSnapshotWithRetry(this.filePath));
   }
 
   async readAsync<T>(reader: (current: string | undefined) => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -144,11 +155,13 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
   async withLockAsync<T>(
     mutator: (current: string | undefined) => Promise<StorageLockResult<T>>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<T> {
     signal?.throwIfAborted();
     this.ensureParentDirectory();
     let release: (() => Promise<void>) | undefined;
     let compromisedError: Error | undefined;
+    const commitAfterLock = options?.commitAfterLock === true;
     const throwIfCompromised = () => {
       if (compromisedError) throw compromisedError;
     };
@@ -158,13 +171,13 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
         compromisedError = error;
       }, signal);
       throwIfCompromised();
-      signal?.throwIfAborted();
+      if (!commitAfterLock) signal?.throwIfAborted();
       const { result, next } = await mutator(readPrivateRegularFileIfExists(this.filePath));
       throwIfCompromised();
-      signal?.throwIfAborted();
+      if (!commitAfterLock) signal?.throwIfAborted();
       if (next !== undefined) this.writePrivate(next);
       throwIfCompromised();
-      signal?.throwIfAborted();
+      if (!commitAfterLock) signal?.throwIfAborted();
       return result;
     } finally {
       if (release) {
@@ -234,7 +247,18 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
     const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
     writePrivateFileSync(tempPath, contents);
     try {
-      renameSync(tempPath, this.filePath);
+      const deadline = Date.now() + DEFAULT_SYNC_LOCK_TIMEOUT_MS;
+      while (true) {
+        try {
+          renameSync(tempPath, this.filePath);
+          return;
+        } catch (error) {
+          if (!isTransientWindowsAccessError(error)) throw error;
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) throw error;
+          Atomics.wait(syncSleepState, 0, 0, Math.min(SYNC_LOCK_RETRY_INTERVAL_MS, remainingMs));
+        }
+      }
     } finally {
       rmSync(tempPath, { force: true });
     }
@@ -243,6 +267,28 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
 
 function readPrivateRegularFileIfExists(filePath: string): string | undefined {
   return pathEntryExists(filePath) ? readPrivateRegularFile(filePath) : undefined;
+}
+
+function readPrivateRegularFileSnapshotWithRetry(filePath: string): string | undefined {
+  const deadline = Date.now() + DEFAULT_SYNC_LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      return readPrivateRegularFileIfExists(filePath);
+    } catch (error) {
+      if (!isTransientWindowsAccessError(error)) throw error;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw error;
+      Atomics.wait(syncSleepState, 0, 0, Math.min(SYNC_LOCK_RETRY_INTERVAL_MS, remainingMs));
+    }
+  }
+}
+
+function isTransientWindowsAccessError(error: unknown): boolean {
+  return (
+    process.platform === "win32" &&
+    isNodeError(error) &&
+    (error.code === "EBUSY" || error.code === "EPERM" || error.code === "EACCES")
+  );
 }
 
 function pathEntryExists(filePath: string): boolean {
@@ -265,8 +311,14 @@ function readPrivateRegularFile(filePath: string): string {
 
 export class InMemoryAccountStorageBackend implements AccountStorageBackend {
   private value: string | undefined;
+  private locked = false;
+  private readonly waiters: Array<() => void> = [];
 
   read<T>(reader: (current: string | undefined) => T): T {
+    return reader(this.value);
+  }
+
+  readSnapshot<T>(reader: (current: string | undefined) => T): T {
     return reader(this.value);
   }
 
@@ -286,12 +338,50 @@ export class InMemoryAccountStorageBackend implements AccountStorageBackend {
   async withLockAsync<T>(
     mutator: (current: string | undefined) => Promise<StorageLockResult<T>>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<T> {
+    await this.acquireLock(signal);
+    const commitAfterLock = options?.commitAfterLock === true;
+    try {
+      const { result, next } = await mutator(this.value);
+      if (!commitAfterLock) signal?.throwIfAborted();
+      if (next !== undefined) this.value = next;
+      return result;
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  private acquireLock(signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const { result, next } = await mutator(this.value);
-    signal?.throwIfAborted();
-    if (next !== undefined) this.value = next;
-    return result;
+    if (!this.locked) {
+      this.locked = true;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const index = this.waiters.indexOf(grant);
+        if (index >= 0) this.waiters.splice(index, 1);
+        reject(
+          signal?.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted", "AbortError"),
+        );
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiters.push(grant);
+    });
+  }
+
+  private releaseLock(): void {
+    const next = this.waiters.shift();
+    if (next) {
+      next();
+    } else {
+      this.locked = false;
+    }
   }
 }
 

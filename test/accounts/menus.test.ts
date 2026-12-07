@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { initTheme, ModelRegistry, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { beforeAll, test } from "vitest";
-import accountsExtension, { AccountStore } from "../../src/accounts.js";
+import accountsExtension, { AccountStore, FAIL_CLOSED_API_KEY } from "../../src/accounts.js";
 import { ACCOUNT_SELECTION_ENTRY_TYPE } from "../../src/session-selection.js";
 import { InMemoryAccountStorageBackend } from "../../src/storage.js";
 import { isolateAccountEnvironment } from "../isolate-account-environment.js";
@@ -349,4 +349,101 @@ test("remove account confirms and active removal restores default provider auth"
   assert.equal(state.accounts.personal?.access, "access-personal");
   assert.equal(keys.has("anthropic"), false);
   assert.match(confirmCalls[0]?.message ?? "", /Remove Anthropic account "work"/);
+});
+
+test("manual switch to OpenAI Codex warns when the current native OpenAI model is unsupported by Codex", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { active: "oai", accounts: { oai: credential("oai") } },
+      "openai-codex": { accounts: { cx: credential("cx") } },
+    },
+  });
+  const mock = createMockPi();
+  accountsExtension(mock.pi, {
+    store,
+    providers: [fakeProvider("openai"), fakeProvider("openai-codex")],
+  });
+  const { registry } = runtimeHarness(mock);
+  const sessionManager = createTestSessionManager();
+  const openaiOnlyModel = {
+    provider: "openai",
+    id: "gpt-openai-only",
+    api: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+  };
+  const { ctx, notifications } = createInteractiveAccountContext(
+    {
+      model: openaiOnlyModel,
+      modelRegistry: registry,
+      sessionManager,
+    },
+    { selections: ["Switch OpenAI account", "cx (Codex)"] },
+  );
+
+  await startSessionAndWaitForCurrentProvider(mock, ctx);
+  await mock.commands.get("accounts")?.handler("ignored", ctx);
+
+  const warning = notifications.at(-1);
+  assert.equal(warning?.level, "warning");
+  assert.match(warning?.message ?? "", /not supported by OpenAI Codex/i);
+});
+
+test("removing the active OpenAI pool account switches to the next round-robin account and removing the last falls back to default", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { active: "alpha", accounts: { alpha: credential("alpha"), beta: credential("beta") } },
+      "openai-codex": { accounts: { gamma: credential("gamma") } },
+    },
+  });
+  const mock = createMockPi();
+  accountsExtension(mock.pi, {
+    store,
+    providers: [fakeProvider("openai"), fakeProvider("openai-codex")],
+  });
+  const { registry, keys } = runtimeHarness(mock);
+  const sessionManager = createTestSessionManager();
+
+  const removeAlpha = createInteractiveAccountContext(
+    {
+      model: { provider: "openai", id: "gpt-5.5" },
+      modelRegistry: registry,
+      sessionManager,
+    },
+    { selections: ["Remove account", "OpenAI · alpha"], confirms: [true] },
+  );
+  await startSessionAndWaitForCurrentProvider(mock, removeAlpha.ctx);
+  await mock.commands.get("accounts")?.handler("ignored", removeAlpha.ctx);
+  assert.equal((await store.readProviderAsync("openai")).active, "beta");
+  assert.equal(keys.get("openai"), "access-beta");
+  assert.match(removeAlpha.notifications.at(-1)?.message ?? "", /Switched to OpenAI account "beta"/);
+
+  const removeBeta = createInteractiveAccountContext(
+    {
+      model: { provider: "openai", id: "gpt-5.5" },
+      modelRegistry: registry,
+      sessionManager,
+    },
+    { selections: ["Remove account", "OpenAI · beta"], confirms: [true] },
+  );
+  await mock.commands.get("accounts")?.handler("ignored", removeBeta.ctx);
+  assert.equal((await store.readProviderAsync("openai-codex")).active, "gamma");
+  assert.equal(keys.get("openai-codex"), "access-gamma");
+  assert.match(removeBeta.notifications.at(-1)?.message ?? "", /Switched to OpenAI Codex account "gamma"/);
+
+  const removeGamma = createInteractiveAccountContext(
+    {
+      model: { provider: "openai", id: "gpt-5.5" },
+      modelRegistry: registry,
+      sessionManager,
+    },
+    { selections: ["Remove account", "OpenAI Codex · gamma"], confirms: [true] },
+  );
+  await mock.commands.get("accounts")?.handler("ignored", removeGamma.ctx);
+  assert.equal((await store.readProviderAsync("openai-codex")).active, undefined);
+  assert.equal(keys.get("openai-codex"), FAIL_CLOSED_API_KEY);
+  assert.match(removeGamma.notifications.at(-1)?.message ?? "", /Removed OpenAI Codex account "gamma"/);
 });

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { ensurePrivateDirectorySync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
 import { afterAll, beforeAll, describe, test } from "vitest";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 
@@ -37,7 +38,7 @@ interface RuntimeBuilder {
 
 isolateAccountEnvironment();
 const packageRoot = resolve(".");
-const forbiddenEagerInputs = ["src/account-menu.ts", "src/quota-probe.ts", "src/quota/probe-worker.ts"];
+const forbiddenEagerInputs = ["src/account-menu.ts", "src/quota-probe.ts"];
 const builderUrl = pathToFileURL(join(packageRoot, "scripts/build-runtime.mjs")).href;
 async function loadBuilder(): Promise<RuntimeBuilder> {
   return (await import(builderUrl)) as RuntimeBuilder;
@@ -62,12 +63,12 @@ test(`Pi Accounts eager graph preserves first-use boundaries and external packag
     requireOutput(metadata, "dist/index.ts").inputs = { [forbidden]: {} };
     assert.throws(() => builder.validateEagerGraph(metadata), /First-use implementation is eager/u);
   }
-  const missingWorker = validMetadata();
-  delete missingWorker.outputs?.["dist/chunks/lazy-2.ts"];
-  assert.throws(() => builder.validateEagerGraph(missingWorker), /Missing first-use runtime entry/u);
+  const missingProbe = validMetadata();
+  delete missingProbe.outputs?.["dist/chunks/lazy-1.ts"];
+  assert.throws(() => builder.validateEagerGraph(missingProbe), /Missing first-use runtime entry/u);
   for (const kind of ["import-statement", "dynamic-import"]) {
     const metadata = validMetadata();
-    requireOutput(metadata, "dist/index.ts").imports = [{ path: "dist/chunks/lazy-2.ts", kind }];
+    requireOutput(metadata, "dist/index.ts").imports = [{ path: "dist/chunks/lazy-1.ts", kind }];
     if (kind === "import-statement")
       assert.throws(() => builder.validateEagerGraph(metadata), /First-use implementation is eager/u);
     else assert.doesNotThrow(() => builder.validateEagerGraph(metadata));
@@ -273,7 +274,7 @@ describe("generated runtime", () => {
     agentDir = join(root, "agent");
     const output = join(root, "dist");
     await builder.buildRuntime({ outputDirectory: output });
-    await mkdir(agentDir, { recursive: true });
+    ensurePrivateDirectorySync(agentDir);
     process.env.PI_CODING_AGENT_DIR = agentDir;
     loader = new DefaultResourceLoader({
       cwd: root,
@@ -339,7 +340,7 @@ describe("generated runtime", () => {
     assert.match(notifications.at(-1) ?? "", /requires interactive UI/iu);
 
     const accountsFile = join(agentDir, "pi-accounts.json");
-    await writeFile(
+    writePrivateFileSync(
       accountsFile,
       JSON.stringify({
         version: 1,
@@ -356,7 +357,6 @@ describe("generated runtime", () => {
           },
         },
       }),
-      { mode: 0o600 },
     );
     const choices = ["Set default account", "Anthropic", "work"];
     await command.handler("", {

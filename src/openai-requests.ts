@@ -31,6 +31,8 @@ type SessionRequests = {
   sent?: string;
   compactionFailed?: boolean;
   sweep?: string;
+  wrapper?: StreamWrapper;
+  wrapperSignal?: AbortSignal;
 };
 
 /** Request-local dispatch; never recursively calls modelRegistry.stream or mutates a stream already sent. */
@@ -126,18 +128,25 @@ export class OpenAIRequests {
     }
   }
 
+  private cancelPending(ctx: ExtensionContext): void {
+    const session = this.sessions.get(ctx.sessionManager);
+    session?.pending?.controller.abort();
+    if (session) {
+      session.pending = undefined;
+      session.compactionFailed = false;
+      session.sweep = undefined;
+    }
+  }
+
   dispose(ctx: ExtensionContext): void {
     this.cancel(ctx);
     this.sessions.delete(ctx.sessionManager);
   }
 
-  wrap(
-    ctx: ExtensionContext,
-    _name: string | null,
-    _credential: StoredCredential | undefined,
-    ownerSignal: AbortSignal,
-  ): StreamWrapper {
-    return (stream) => (model, context, options) => {
+  wrap(ctx: ExtensionContext, ownerSignal: AbortSignal): StreamWrapper {
+    const cachedSession = this.session(ctx);
+    if (cachedSession.wrapper && cachedSession.wrapperSignal === ownerSignal) return cachedSession.wrapper;
+    const wrapper: StreamWrapper = (stream) => (model, context, options) => {
       if (!isNativePoolModel(model)) {
         return stream(model, context, options);
       }
@@ -145,9 +154,6 @@ export class OpenAIRequests {
       const inputRevision = session.inputRevision;
       return lazyStream(model, async () => {
         const signal = options?.signal ? AbortSignal.any([ownerSignal, options.signal]) : ownerSignal;
-        if (_credential && options?.apiKey !== (_credential.type === "oauth" ? _credential.access : _credential.key)) {
-          throw new Error("OpenAI request credential conflicts with the captured account.");
-        }
         const previous = session.tail;
         let release!: () => void;
         session.tail = new Promise<void>((resolve) => {
@@ -209,10 +215,17 @@ export class OpenAIRequests {
         return dispatch(ready.targetModel, context, next);
       });
     };
+    cachedSession.wrapper = wrapper;
+    cachedSession.wrapperSignal = ownerSignal;
+    return wrapper;
   }
 
   registerLifecycle(): void {
-    this.pi.on("input", (_event, ctx) => {
+    this.pi.on("input", (event, ctx) => {
+      if (event.streamingBehavior) {
+        this.cancelPending(ctx);
+        return;
+      }
       this.cancel(ctx, true);
     });
     this.pi.on("agent_settled", (_event, ctx) => {

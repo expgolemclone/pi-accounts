@@ -1098,7 +1098,7 @@ test("shutdown aborts blocked startup initialization and a later session starts 
   await mock.events.get("session_start")?.[0]?.({}, newContext.ctx);
   await mock.events.get("before_agent_start")?.[0]?.({}, newContext.ctx);
   assert.equal(runtime.keys.get("anthropic"), "access-anthropic");
-  assert.equal(newContext.statuses.get(ACCOUNTS_STATUS_KEY), "account:work");
+  assert.equal(newContext.statuses.get(ACCOUNTS_STATUS_KEY), "account:work (Anthropic)");
   await mock.events.get("session_shutdown")?.[0]?.({}, newContext.ctx);
 });
 
@@ -1326,7 +1326,7 @@ test("an older overlapping provider sync cannot publish stale inactive state", a
   await older;
 
   assert.equal(keys.get("openai-codex"), "access-codex");
-  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:work");
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:work (Codex)");
   assert.deepEqual(invalidations, ["test-session"]);
 });
 
@@ -1380,7 +1380,7 @@ test("an obsolete invalidation failure cannot fail closed a newer successful syn
   await older;
 
   assert.equal(keys.get("openai-codex"), "access-codex");
-  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:work");
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:work (Codex)");
 });
 
 test("connection invalidation failure replaces active Codex auth with fail-closed state", async () => {
@@ -1712,4 +1712,81 @@ test("an overlapping account switch reports when its requested account was super
 
   assert.equal((await store.readProviderAsync("openai-codex")).active, "beta");
   assert.match(olderContext.notifications.at(-1)?.message ?? "", /alpha.*superseded/);
+});
+
+test("status bar shows the active OpenAI pool provider badge even during cross-provider model usage", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { accounts: { oai: credential("oai") } },
+      "openai-codex": { active: "cx", accounts: { cx: credential("cx") } },
+    },
+  });
+  const mock = createMockPi();
+  accountsExtension(mock.pi, {
+    store,
+    providers: [fakeProvider("openai"), fakeProvider("openai-codex")],
+  });
+  const { registry } = runtimeHarness(mock);
+  const sessionManager = createTestSessionManager();
+  const { ctx, statuses } = createMockContext({
+    model: { provider: "openai", id: "gpt-5.5" },
+    modelRegistry: registry,
+    sessionManager,
+  });
+
+  await startSessionAndWaitForCurrentProvider(mock, ctx);
+  await mock.events.get("before_agent_start")?.[0]?.({}, ctx);
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:cx (Codex)");
+
+  const switchCtx = createInteractiveAccountContext(
+    {
+      model: { provider: "openai", id: "gpt-5.5" },
+      modelRegistry: registry,
+      sessionManager,
+    },
+    { selections: ["Switch OpenAI account", "oai (OpenAI)"] },
+  );
+  await mock.commands.get("accounts")?.handler("ignored", switchCtx.ctx);
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:oai (OpenAI)");
+  await mock.events.get("session_shutdown")?.[0]?.({}, ctx);
+});
+
+test("before_agent_start does not abort an active OpenAI pool turn when the inactive pool sibling fails restoreDefault", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { accounts: { oai: credential("oai") } },
+      "openai-codex": { active: "cx", accounts: { cx: credential("cx") } },
+    },
+  });
+  const mock = createMockPi();
+  accountsExtension(mock.pi, {
+    store,
+    providers: [fakeProvider("openai"), fakeProvider("openai-codex")],
+  });
+  const { registry } = runtimeHarness(mock);
+  const originalRemove = registry.runtime.removeRuntimeApiKey.bind(registry.runtime);
+  registry.runtime.removeRuntimeApiKey = async (provider: string) => {
+    if (provider === "openai") throw new Error("inactive sibling remove error");
+    return originalRemove(provider);
+  };
+  let aborts = 0;
+  const { ctx, statuses } = createMockContext({
+    model: { provider: "openai", id: "gpt-5.5" },
+    modelRegistry: registry,
+    sessionManager: createTestSessionManager(),
+    abort: () => {
+      aborts += 1;
+    },
+  });
+
+  await mock.events.get("session_start")?.[0]?.({}, ctx);
+  await mock.events.get("before_agent_start")?.[0]?.({}, ctx);
+  await mock.events.get("turn_start")?.[0]?.({}, ctx);
+  assert.equal(aborts, 0);
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:cx (Codex)");
+  await mock.events.get("session_shutdown")?.[0]?.({}, ctx);
 });

@@ -774,7 +774,7 @@ test("expired credentials refresh with a concrete signal and activate", async ()
   assert.equal(keys.get("anthropic"), "access-refreshed");
 });
 
-test("refresh invalidation rejects stale credentials and rotates the signal", async () => {
+test("refresh invalidation returns inactive immediately while persisting started single-use refresh tokens", async () => {
   const store = new AccountStore(new InMemoryAccountStorageBackend());
   await store.write({
     version: 1,
@@ -802,15 +802,12 @@ test("refresh invalidation rejects stale credentials and rotates the signal", as
       await firstRelease;
       return {
         ...current,
-        access: "access-stale",
+        access: "access-rotated",
+        refresh: "refresh-rotated",
         expires: Date.now() + 60 * 60 * 1000,
       };
     }
-    return {
-      ...current,
-      access: "access-fresh",
-      expires: Date.now() + 60 * 60 * 1000,
-    };
+    throw new Error("duplicate refresh should not occur after rotated token commits");
   };
   const mock = createMockPi();
   const coordinator = new RuntimeAuthCoordinator(provider);
@@ -820,24 +817,28 @@ test("refresh invalidation rejects stale credentials and rotates the signal", as
   const staleActivation = ensureStoredSelection(coordinator, ctx, store);
   await started;
   coordinator.invalidate(ctx);
-  releaseFirst();
   const staleResult = await staleActivation;
-  const freshResult = await ensureStoredSelection(coordinator, ctx, store);
-
   assert.equal(staleResult.status, "inactive");
+  assert.equal(keys.has("anthropic"), false);
+  const freshActivation = ensureStoredSelection(coordinator, ctx, store);
+  releaseFirst();
+  const freshResult = await freshActivation;
+
   assert.deepEqual(freshResult, {
     status: "active",
     providerId: "anthropic",
     accountName: "work",
   });
-  assert.equal(signals.length, 2);
+  assert.equal(signals.length, 1);
   assert.ok(signals[0] instanceof AbortSignal);
-  assert.equal(signals[0].aborted, true);
-  assert.ok(signals[1] instanceof AbortSignal);
-  assert.equal(signals[1].aborted, false);
-  assert.notEqual(signals[0], signals[1]);
-  assert.equal((await store.readProviderAsync("anthropic")).accounts.work?.access, "access-fresh");
-  assert.equal(keys.get("anthropic"), "access-fresh");
+  assert.equal(signals[0].aborted, false);
+  const stored = (await store.readProviderAsync("anthropic")).accounts.work;
+  assert.equal(stored?.type, "oauth");
+  if (stored?.type === "oauth") {
+    assert.equal(stored.access, "access-rotated");
+    assert.equal(stored.refresh, "refresh-rotated");
+  }
+  assert.equal(keys.get("anthropic"), "access-rotated");
 });
 
 test("invalid refreshed credentials fail closed instead of escaping storage validation", async () => {
@@ -891,4 +892,24 @@ test("fail-closed runtime keys are attempted even when a provider overlay is rej
   const result = await ensureStoredSelection(coordinator, ctx, store);
   assert.equal(result.status, "error");
   assert.equal(keys.get("openai-codex"), FAIL_CLOSED_API_KEY);
+});
+
+test("restoreDefault checks local auth status without calling runtime.checkAuth", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const mock = createMockPi();
+  const coordinator = new RuntimeAuthCoordinator(fakeProvider("openai"));
+  const { registry } = runtimeHarness(mock);
+  let checkAuthCalls = 0;
+  Object.assign(registry.runtime, {
+    getProviderAuthStatus: () => ({ authenticated: true }),
+    checkAuth: async () => {
+      checkAuthCalls += 1;
+      throw new Error("should not call network checkAuth");
+    },
+  });
+  const { ctx } = createMockContext({ modelRegistry: registry });
+
+  const result = await coordinator.ensureActive(ctx, store, null);
+  assert.deepEqual(result, { status: "inactive", providerId: "openai" });
+  assert.equal(checkAuthCalls, 0);
 });

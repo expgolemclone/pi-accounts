@@ -58,6 +58,19 @@ export function listOpenAIPoolAccounts(
   return entries;
 }
 
+export function orderOpenAIPoolCandidates(
+  data: AccountsData,
+  current: { provider?: OpenAIPoolProviderId; account: string | null } | undefined,
+): OpenAIPoolCandidate[] {
+  const candidates = listOpenAIPoolAccounts(data)
+    .filter(({ credential }) => credential.type === "oauth")
+    .map(({ provider, account }) => ({ provider, account }));
+  if (!current || current.account === null) return candidates;
+  const index = candidates.findIndex((candidate) => samePoolCandidate(candidate, current));
+  if (index === -1) return candidates;
+  return [...candidates.slice(index + 1), ...candidates.slice(0, index)];
+}
+
 export function readSharedSelection(data: AccountsData): SharedSelection | undefined {
   // An older running Pi can write a legacy selection after migration. Treat that
   // as a newer explicit choice and migrate it again instead of silently reverting it.
@@ -117,7 +130,11 @@ export function shouldPreconfigureOpenAIPool(data: AccountsData): boolean {
   return chooseOpenAIAccount(data) !== undefined;
 }
 
-function syncPoolProviders(data: AccountsData, selection: SharedSelection, stampGenerations = false): AccountsData {
+export function syncPoolProviders(
+  data: AccountsData,
+  selection: SharedSelection,
+  stampGenerations = false,
+): AccountsData {
   let providers = defineOwnMap(data.providers);
   for (const providerId of OPENAI_POOL_PROVIDERS) {
     const current = providers[providerId];
@@ -215,5 +232,55 @@ export class OpenAISelection {
       return syncPoolProviders(data, published, true);
     }, signal);
     return published;
+  }
+
+  async removeAccount(
+    providerId: OpenAIPoolProviderId,
+    accountName: string,
+    signal?: AbortSignal,
+    isCurrent: () => boolean = () => true,
+  ): Promise<{ removed: boolean; removedSelection: boolean; nextSelection?: SharedSelection }> {
+    let removed = false;
+    let removedSelection = false;
+    let nextSelection: SharedSelection | undefined;
+    await this.store.updateAsync(async (data) => {
+      signal?.throwIfAborted();
+      const state = data.providers[providerId];
+      if (!isCurrent() || !state || !getOwnCredential(state.accounts, accountName)) return data;
+      removed = true;
+      const shared = readSharedSelection(data);
+      removedSelection =
+        shared !== undefined &&
+        shared.account !== null &&
+        shared.provider === providerId &&
+        shared.account === accountName;
+      const replacement = removedSelection ? orderOpenAIPoolCandidates(data, shared)[0] : undefined;
+      const accounts = defineOwnMap(state.accounts);
+      delete accounts[accountName];
+      const nextProviderState: ProviderAccountsData = {
+        ...state,
+        active: state.active === accountName ? undefined : state.active,
+        accounts,
+      };
+      delete nextProviderState.sharedSelection;
+      let providers = defineOwn(data.providers, providerId, nextProviderState);
+      if (providers.openai && Object.hasOwn(providers.openai, "sharedSelection")) {
+        const cleanedOpenAI = { ...providers.openai };
+        delete cleanedOpenAI.sharedSelection;
+        providers = defineOwn(providers, "openai", cleanedOpenAI);
+      }
+      const baseData: AccountsData = { ...data, providers };
+      if (removedSelection) {
+        nextSelection = replacement
+          ? { provider: replacement.provider, account: replacement.account, revision: randomUUID() }
+          : { account: null, revision: randomUUID() };
+        return syncPoolProviders(baseData, nextSelection, true);
+      }
+      if (shared) {
+        return syncPoolProviders(baseData, shared, false);
+      }
+      return baseData;
+    }, signal);
+    return { removed, removedSelection, nextSelection };
   }
 }

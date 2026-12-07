@@ -145,7 +145,7 @@ test("non-quota probe failures stop without trying more candidates", async () =>
     assert.equal(probes, 1);
   }));
 
-for (const reason of ["credential", "authentication"] as const) {
+for (const reason of ["credential", "authentication", "provider", "reply", "transport", "inference_timeout"] as const) {
   test(`a candidate's ${reason} failure does not prevent trying the remaining accounts`, async () =>
     fixture(async (h) => {
       const attempted: string[] = [];
@@ -205,7 +205,7 @@ for (const reason of ["credential", "authentication"] as const) {
     }));
 }
 
-for (const reason of ["modules", "initialization", "transport", "provider", "reply"] as const) {
+for (const reason of ["modules"] as const) {
   test(`safe ${reason} failure is published to late waiters without another probe`, async () =>
     fixture(async (h) => {
       let probes = 0;
@@ -222,6 +222,40 @@ for (const reason of ["modules", "initialization", "transport", "provider", "rep
       assert.equal((await h.selection.ensure()).revision, h.failed.revision);
     }));
 }
+
+test("round-robin candidate order starts immediately after the failed account", async () =>
+  fixture(async (h) => {
+    await h.store.write({
+      version: 1,
+      providers: {
+        openai: {
+          accounts: {
+            a: credential("a"),
+            b: credential("b"),
+            c: credential("c"),
+          },
+        },
+        "openai-codex": {
+          accounts: {
+            d: credential("d"),
+          },
+        },
+      },
+    });
+    const failed = await h.selection.select({ provider: "openai", account: "b" });
+    assert.ok(failed);
+    const attempted: string[] = [];
+    const stopped = await h.createRecovery().recover(
+      failed,
+      async (candidate) => {
+        attempted.push(`${candidate.provider}:${candidate.account}`);
+        return "quota";
+      },
+      new AbortController().signal,
+    );
+    assert.equal(stopped.status, "stopped");
+    assert.deepEqual(attempted, ["openai:c", "openai-codex:d", "openai:a"]);
+  }));
 
 test("unexpected probe exceptions cannot leak credentials or terminal controls into shared results", async () =>
   fixture(async (h) => {
@@ -413,9 +447,12 @@ test("a competing fresh sweep supersedes an older continuation without borrowing
     const replacement = await h.selection.ensure();
     const started = deferred<void>();
     const release = deferred<"pong">();
+    const freshAttempted: string[] = [];
     const fresh = h.createRecovery().recover(
       replacement,
       async (candidate) => {
+        freshAttempted.push(candidate.account);
+        if (candidate.account === "second") return "quota";
         assert.equal(candidate.account, "failed");
         started.resolve();
         return release.promise;
@@ -436,6 +473,7 @@ test("a competing fresh sweep supersedes an older continuation without borrowing
     release.resolve("pong");
     const result = await fresh;
     assert.equal(result.status, "ready");
+    assert.deepEqual(freshAttempted, ["second", "failed"]);
     if (result.status === "ready") assert.equal(result.round, replacement.revision);
   }));
 
@@ -460,7 +498,7 @@ test("quota probes consume candidates too and accounts added mid-sweep do not ex
     // A separate request has no exclusion inherited from the completed sweep.
     const fresh = await h.createRecovery().recover(await h.selection.ensure(), probe, signal);
     assert.equal(fresh.status, "ready");
-    assert.deepEqual(attempted, ["first", "second", "failed"]);
+    assert.deepEqual(attempted, ["first", "second", "later"]);
   }));
 
 test("removed remaining candidates are skipped without repeating earlier probes", async () =>

@@ -2,7 +2,12 @@ import { join } from "node:path";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type AccountProviderId, SUPPORTED_PROVIDER_IDS } from "./oauth.js";
-import { type AccountStorageBackend, FileAccountStorageBackend, InMemoryAccountStorageBackend } from "./storage.js";
+import {
+  type AccountStorageBackend,
+  FileAccountStorageBackend,
+  InMemoryAccountStorageBackend,
+  type StorageLockOptions,
+} from "./storage.js";
 
 export const ACCOUNTS_FILE = "pi-accounts.json";
 const ACCOUNT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -67,6 +72,10 @@ export class AccountStore {
     return this.backend.read((current) => parseAccountsData(current));
   }
 
+  readSnapshot(): AccountsData {
+    return this.backend.readSnapshot ? this.backend.readSnapshot((current) => parseAccountsData(current)) : this.read();
+  }
+
   async readAsync(signal?: AbortSignal): Promise<AccountsData> {
     return this.serialized(() => this.backend.readAsync(async (current) => parseAccountsData(current), signal), signal);
   }
@@ -82,13 +91,18 @@ export class AccountStore {
   async updateAsync(
     mutator: (data: AccountsData) => Promise<AccountsData>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<AccountsData> {
     return this.serialized(
       async () =>
-        this.backend.withLockAsync(async (current) => {
-          const next = await mutator(parseAccountsData(current));
-          return { result: normalizeAccountsData(next), next: stringifyAccountsData(next) };
-        }, signal),
+        this.backend.withLockAsync(
+          async (current) => {
+            const next = await mutator(parseAccountsData(current));
+            return { result: normalizeAccountsData(next), next: stringifyAccountsData(next) };
+          },
+          signal,
+          options,
+        ),
       signal,
     );
   }
@@ -109,15 +123,20 @@ export class AccountStore {
     providerId: AccountProviderId,
     mutator: (state: ProviderAccountsData) => Promise<ProviderAccountsData>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<ProviderAccountsData> {
     let updated = emptyProviderState();
-    await this.updateAsync(async (data) => {
-      updated = normalizeProviderState(await mutator(cloneProviderState(data.providers[providerId])));
-      return {
-        ...data,
-        providers: defineOwn(data.providers, providerId, updated),
-      };
-    }, signal);
+    await this.updateAsync(
+      async (data) => {
+        updated = normalizeProviderState(await mutator(cloneProviderState(data.providers[providerId])));
+        return {
+          ...data,
+          providers: defineOwn(data.providers, providerId, updated),
+        };
+      },
+      signal,
+      options,
+    );
     return updated;
   }
 

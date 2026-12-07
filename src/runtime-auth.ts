@@ -9,17 +9,19 @@ import {
   type ProviderHeaders,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { defineOwn, getOwnCredential, type StoredCredential } from "./account-store.js";
+import { credentialGeneration, defineOwn, getOwnCredential, type StoredCredential } from "./account-store.js";
 import type { AccountActivationErrorCode } from "./accounts-protocol.js";
 import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-verification.js";
 import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
 import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential-source.js";
 import type { StreamWrapper } from "./quota-tracking.js";
 import { isOpenAIPoolProvider } from "./shared-selection.js";
+import type { StorageLockOptions } from "./storage.js";
 
 export const RUNTIME_FAIL_CLOSED_API_KEY = "pi-accounts-auth-failed";
 const RUNTIME_HEADER_AUTH_SELECTOR = "pi-accounts-header-auth";
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
+const OAUTH_REFRESH_TIMEOUT_MS = 15_000;
 const SHUTDOWN_CATALOG_REFRESH_TIMEOUT_MS = 3_000;
 
 type RuntimeAuthStorage = {
@@ -68,6 +70,7 @@ export type RuntimeAccountStore = {
     providerId: AccountProviderId,
     mutator: (state: ProviderAccountState) => Promise<ProviderAccountState>,
     signal?: AbortSignal,
+    options?: StorageLockOptions,
   ): Promise<ProviderAccountState>;
 };
 
@@ -82,24 +85,75 @@ export type EnsureActiveProviderAuthResult =
       code?: AccountActivationErrorCode;
     };
 
-export async function refreshAccountCredential<T extends ProviderAccountState>(
-  state: T,
+function raceWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted", "AbortError"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const settle = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      action();
+    };
+    const onAbort = () =>
+      settle(() =>
+        reject(
+          signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted", "AbortError"),
+        ),
+      );
+    signal.addEventListener("abort", onAbort, { once: true });
+    operation.then(
+      (value) => settle(() => resolve(value)),
+      (error) => settle(() => reject(error)),
+    );
+  });
+}
+
+/**
+ * Refresh an expired OAuth credential under the store lock. Once the network refresh starts,
+ * ignore caller cancellation (bounded only by a dedicated timeout) so a rotated single-use
+ * refresh token is always persisted before the lock is released.
+ */
+export async function refreshStoredAccountCredential(
+  store: RuntimeAccountStore,
+  providerId: AccountProviderId,
   name: string,
   provider: AccountProviderAdapter,
   ctx: ExtensionContext,
   now: number,
   signal: AbortSignal,
-): Promise<T> {
-  const current = getOwnCredential(state.accounts, name);
-  if (current?.type !== "oauth" || current.expires > now + REFRESH_SKEW_MS) return state;
+  expectedGeneration?: string,
+): Promise<ProviderAccountState> {
   signal.throwIfAborted();
-  const refreshed = await resolveProviderOAuth(provider, ctx).refresh(current, signal);
-  signal.throwIfAborted();
-  const credential =
-    isOpenAIPoolProvider(provider.id) && current.piAccountsGeneration
-      ? { ...refreshed, piAccountsGeneration: current.piAccountsGeneration }
-      : refreshed;
-  return { ...state, accounts: defineOwn(state.accounts, name, credential) };
+  const operation = store.updateProviderAsync(
+    providerId,
+    async (latest) => {
+      const current = getOwnCredential(latest.accounts, name);
+      if (expectedGeneration !== undefined && credentialGeneration(current) !== expectedGeneration) {
+        throw new Error("OpenAI candidate was replaced before probing.");
+      }
+      if (current?.type !== "oauth" || current.expires > now + REFRESH_SKEW_MS) return latest;
+      signal.throwIfAborted();
+      const refreshed = await resolveProviderOAuth(provider, ctx).refresh(
+        current,
+        AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS),
+      );
+      const credential =
+        isOpenAIPoolProvider(provider.id) && current.piAccountsGeneration
+          ? { ...refreshed, piAccountsGeneration: current.piAccountsGeneration }
+          : refreshed;
+      return { ...latest, accounts: defineOwn(latest.accounts, name, credential) };
+    },
+    signal,
+    { commitAfterLock: true },
+  );
+  // If caller cancels after refresh started, keep persistence running without unhandled rejections.
+  void operation.catch(() => undefined);
+  return raceWithSignal(operation, signal);
 }
 
 export class RuntimeAuthCoordinator {
@@ -114,12 +168,7 @@ export class RuntimeAuthCoordinator {
   constructor(
     readonly provider: AccountProviderAdapter,
     private readonly failClosedApiKey = RUNTIME_FAIL_CLOSED_API_KEY,
-    private readonly trackRequest?: (
-      ctx: ExtensionContext,
-      name: string | null,
-      credential: StoredCredential | undefined,
-      signal: AbortSignal,
-    ) => StreamWrapper | undefined,
+    private readonly trackRequest?: (ctx: ExtensionContext, signal: AbortSignal) => StreamWrapper | undefined,
   ) {
     this.controller = new RuntimeApiKeyController(provider.id);
     this.overlay = new RuntimeProviderOverlay(provider, failClosedApiKey);
@@ -195,18 +244,22 @@ export class RuntimeAuthCoordinator {
       let refreshError: unknown;
       let current = state;
       try {
-        current = await store.updateProviderAsync(
+        current = await refreshStoredAccountCredential(
+          store,
           this.provider.id,
-          async (latest) => {
-            const refreshed = await refreshAccountCredential(latest, active, this.provider, ctx, now, refreshSignal);
-            credential = getOwnCredential(refreshed.accounts, active) ?? credential;
-            return refreshed;
-          },
+          active,
+          this.provider,
+          ctx,
+          now,
           refreshSignal,
         );
+        credential = getOwnCredential(current.accounts, active) ?? credential;
       } catch (error) {
         refreshError = error;
         credential = getOwnCredential(current.accounts, active) ?? credential;
+      }
+      if (!this.overlay.isCurrent(operation)) {
+        return { status: "inactive", providerId: this.provider.id };
       }
       if (!getOwnCredential(current.accounts, active)) {
         if (!this.overlay.isCurrent(operation)) {
@@ -306,7 +359,7 @@ export class RuntimeAuthCoordinator {
           operation,
           auth,
           availableModelIds,
-          this.trackRequest?.(ctx, active, credential, ownerSignal ?? refreshSignal),
+          this.trackRequest?.(ctx, ownerSignal ?? refreshSignal),
         )
       ) {
         return { status: "inactive", providerId: this.provider.id };
@@ -456,18 +509,21 @@ export class RuntimeAuthCoordinator {
       await this.rebindRefreshedModel(ctx, operation);
     }
     if (!this.overlay.isCurrent(operation)) return;
-    this.overlay.remove(ctx, operation);
-    const wrap = this.trackRequest?.(ctx, null, undefined, ownerSignal);
-    if (wrap) {
-      this.overlay.apply(ctx, operation, {}, undefined, wrap);
-      const key = await ctx.modelRegistry.getApiKeyForProvider(this.provider.id);
-      signal.throwIfAborted();
-      if (!key) {
-        // Keep Pi's early configured-auth guard traversable so another process can
-        // replace an unconfigured built-in selection before the next request.
-        // The request boundary rejects this non-secret fail-closed sentinel locally.
-        await this.controller.apply(ctx, this.controller.begin(ctx), this.failClosedApiKey);
-      }
+    const wrap = this.trackRequest?.(ctx, ownerSignal);
+    if (!wrap) {
+      this.overlay.remove(ctx, operation);
+      return;
+    }
+    // Check built-in auth locally without triggering a network OAuth refresh or tearing down an owned overlay.
+    const hasBuiltin = await hasBuiltinProviderAuth(ctx, this.provider, signal, this.overlay, operation);
+    signal.throwIfAborted();
+    if (!this.overlay.isCurrent(operation)) return;
+    this.overlay.apply(ctx, operation, {}, undefined, wrap);
+    if (!hasBuiltin) {
+      // Keep Pi's early configured-auth guard traversable so another process can
+      // replace an unconfigured built-in selection before the next request.
+      // The request boundary rejects this non-secret fail-closed sentinel locally.
+      await this.controller.apply(ctx, this.controller.begin(ctx), this.failClosedApiKey);
     }
   }
 
@@ -664,6 +720,8 @@ class RuntimeProviderOverlay {
   private applied: RuntimeProviderRegistration | undefined;
   private baseModels: NonNullable<RuntimeProviderConfig["models"]> | undefined;
   private baseStream: RuntimeProviderConfig["streamSimple"];
+  private lastWrapStream: StreamWrapper | undefined;
+  private wrappedStream: RuntimeProviderConfig["streamSimple"];
 
   constructor(
     private readonly provider: AccountProviderAdapter,
@@ -677,6 +735,10 @@ class RuntimeProviderOverlay {
 
   isCurrent(generation: number): boolean {
     return generation === this.generation;
+  }
+
+  isOwned(): boolean {
+    return this.owned;
   }
 
   apply(
@@ -735,9 +797,16 @@ class RuntimeProviderOverlay {
           throw new Error(`${this.provider.displayName} inference stream is unavailable for request synchronization.`);
         }
         config.api ??= this.provider.id === "openai-codex" ? "openai-codex-responses" : "openai-responses";
-        config.streamSimple = wrapStream(this.baseStream);
+        if (this.lastWrapStream !== wrapStream || !this.wrappedStream) {
+          this.lastWrapStream = wrapStream;
+          this.wrappedStream = wrapStream(this.baseStream);
+        }
+        config.streamSimple = this.wrappedStream;
       }
       next = { kind: "config", config };
+    }
+    if (this.owned && sameProviderRegistration(next, this.applied)) {
+      return true;
     }
     replaceProviderRegistration(ctx, this.provider.id, current, next);
     this.owned = true;
@@ -849,7 +918,51 @@ class RuntimeProviderOverlay {
     this.applied = undefined;
     this.baseModels = undefined;
     this.baseStream = undefined;
+    this.lastWrapStream = undefined;
+    this.wrappedStream = undefined;
   }
+}
+
+async function hasBuiltinProviderAuth(
+  ctx: ExtensionContext,
+  provider: AccountProviderAdapter,
+  signal: AbortSignal,
+  overlay: RuntimeProviderOverlay,
+  operation: number,
+): Promise<boolean> {
+  const providerId = provider.id;
+  const registry = ctx.modelRegistry as unknown as {
+    getProviderAuthStatus?: (provider: string) => { configured: boolean; source?: string };
+    runtime?: {
+      checkAuth?: (provider: string, options?: { signal?: AbortSignal }) => Promise<unknown>;
+      credentials?: { read?: (provider: string, options?: { signal?: AbortSignal }) => Promise<unknown> };
+    };
+    getApiKeyForProvider?: (provider: string) => Promise<string | undefined>;
+  };
+  if (typeof registry.getProviderAuthStatus === "function") {
+    const status = registry.getProviderAuthStatus(providerId);
+    if (status.configured && status.source !== "runtime" && status.source !== "fallback") {
+      return true;
+    }
+  }
+  if (provider.requiresApiKeyBridge && typeof registry.runtime?.credentials?.read === "function") {
+    return (await registry.runtime.credentials.read(providerId, { signal })) !== undefined;
+  }
+  if (typeof registry.runtime?.checkAuth === "function") {
+    if (provider.requiresApiKeyBridge && overlay.isOwned()) {
+      overlay.remove(ctx, operation);
+    }
+    const checked = await registry.runtime.checkAuth(providerId, { signal });
+    return checked !== undefined;
+  }
+  if (typeof registry.getApiKeyForProvider === "function") {
+    if (provider.requiresApiKeyBridge && overlay.isOwned()) {
+      overlay.remove(ctx, operation);
+    }
+    const key = await registry.getApiKeyForProvider(providerId);
+    return Boolean(key && key !== RUNTIME_FAIL_CLOSED_API_KEY);
+  }
+  return false;
 }
 
 class RuntimeApiKeyController {
@@ -1143,10 +1256,16 @@ function shallowConfigEqual(
   if (!left || !right) return !left && !right;
   const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
   for (const key of keys) {
-    if (
-      !Object.is((left as unknown as Record<string, unknown>)[key], (right as unknown as Record<string, unknown>)[key])
-    )
-      return false;
+    const leftValue = (left as unknown as Record<string, unknown>)[key];
+    const rightValue = (right as unknown as Record<string, unknown>)[key];
+    if (key === "headers" && isRecord(leftValue) && isRecord(rightValue)) {
+      const headerKeys = new Set([...Object.keys(leftValue), ...Object.keys(rightValue)]);
+      for (const headerKey of headerKeys) {
+        if (!Object.is(leftValue[headerKey], rightValue[headerKey])) return false;
+      }
+      continue;
+    }
+    if (!Object.is(leftValue, rightValue)) return false;
   }
   return true;
 }

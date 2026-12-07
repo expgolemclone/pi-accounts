@@ -791,8 +791,8 @@ test("a successful real tool response ends the sweep before another quota in the
   );
   await use(h, async ({ session }) => {
     await session.prompt("finish both recoveries");
-    assert.deepEqual(requests, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-b", "Bearer offline-a"]);
-    assert.deepEqual(probes, ["b", "a"]);
+    assert.deepEqual(requests, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-b", "Bearer offline-c"]);
+    assert.deepEqual(probes, ["b", "c"]);
     assert.match(inputs[3] ?? "", /COMPLETED_TOOL_RESULT/);
     assert.equal(session.getLastAssistantText(), "second sweep recovered");
   });
@@ -890,8 +890,8 @@ test("Escape during a later candidate stops the sweep and new input can reuse ea
     assert.equal((await selection.ensure()).account, "b");
     retrying = true;
     await session.prompt("start a new sweep");
-    assert.deepEqual(requests, ["a", "b", "b", "a"]);
-    assert.deepEqual(probes, ["b", "c", "a"]);
+    assert.deepEqual(requests, ["a", "b", "b", "c", "a"]);
+    assert.deepEqual(probes, ["b", "c", "c", "a"]);
     assert.equal(session.getLastAssistantText(), "recovered after cancellation");
   });
 });
@@ -927,8 +927,8 @@ test("a settled non-quota failure discards the sweep before an independent idle 
       messages: [{ role: "user", content: "independent idle request", timestamp: 0 }],
     });
     assert.equal(result.stopReason, "error");
-    assert.deepEqual(probes, ["b", "a"]);
-    assert.equal((await selection.ensure()).account, "a");
+    assert.deepEqual(probes, ["b", "c"]);
+    assert.equal((await selection.ensure()).account, "c");
     assert.equal(session.isIdle, true);
   });
 });

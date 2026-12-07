@@ -179,6 +179,12 @@ describe.each(["source", "bundled"])("%s probe", (mode) => {
     assert.equal(requests, 1);
   });
 
+  test.each(["Pong", "pong.", "PONG!"])("probe accepts normalized pong reply %s", async (reply) => {
+    pong(response, reply);
+    assert.equal(await operation, "pong");
+    assert.equal(requests, 1);
+  });
+
   for (const fixture of [
     { status: 429, message: OPENAI_QUOTA_MESSAGE, expected: "quota" },
     { status: 429, message: "Try again later", expected: "invalid" },

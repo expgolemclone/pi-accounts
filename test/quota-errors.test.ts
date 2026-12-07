@@ -7,20 +7,26 @@ import {
   isCodexQuotaError,
   isOpenAIQuotaError,
   OPENAI_QUOTA_MESSAGE as message,
+  OPENAI_WORKPLACE_QUOTA_CODE as workplaceCode,
 } from "../src/quota-errors.js";
 
 const suffix = "\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage";
+const workplaceSuffix = "\nYou have reached your workspace usage limit for this model.";
 const http = (body: unknown, status = 429) => `OpenAI API error (${status}): ${JSON.stringify(body)}`;
 
 test.each([
   message,
   `Error: ${message}`,
   `${code}: ${message}`,
+  `${workplaceCode}: Individual usage limit exceeded`,
+  `${workplaceCode}: Individual usage limit exceeded${workplaceSuffix}`,
   `Error Code ${code}: ${message}`,
   `unknown: ${message}`,
   `Error Code undefined: ${message}`,
   http({ code, message }),
+  http({ code: workplaceCode, message: "Workspace individual limit exceeded" }),
   http({ error: { code, message } }),
+  http({ error: { code: workplaceCode, message: "Workspace individual limit exceeded" } }),
   http({ message }),
   http({ detail: message }),
   `OpenAI API error (429): 429 ${message}`,
@@ -158,7 +164,14 @@ test.each([
   "You have hit your ChatGPT usage limit (Plus). Try again in ~12 min.",
   http({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
   http({ error: { code: "rate_limit_exceeded", resets_in_seconds: 120 } }),
-])("recognizes Codex subscription quota: %s", (error) => {
+  http({ error: { code: "usage_not_included" } }, 402),
+  http({ error: { code: "usage_not_included" } }, 403),
+  JSON.stringify({ detail: { code: "deactivated_workspace" } }),
+  `Codex error: ${JSON.stringify({ detail: { code: "deactivated_workspace" } })}`,
+  http({ detail: { code: "deactivated_workspace" } }, 402),
+  http({ detail: { code: "deactivated_workspace" } }, 403),
+  http({ detail: { code: "deactivated_workspace" } }, 400),
+])("recognizes Codex subscription quota and unusable workspace errors: %s", (error) => {
   assert.equal(isCodexQuotaError(error), true);
 });
 
@@ -167,8 +180,28 @@ test.each([
   http({ error: { code: "invalid_api_key", message: "The usage limit has been reached" } }),
   http({ error: { code: "rate_limit_exceeded", message: "Too many requests" } }),
   http({ error: { code: "usage_limit_reached" } }, 401),
+  http({ detail: { code: "deactivated_workspace" } }, 401),
+  http({ error: { code: "forbidden", message: "Access denied" } }, 403),
 ])("does not confuse Codex authentication and ordinary rate limits with quota: %s", (error) => {
   assert.equal(isCodexQuotaError(error), false);
+});
+
+test.each([
+  [402, { detail: { code: "deactivated_workspace" } }, true],
+  [403, { error: { code: "usage_not_included" } }, true],
+  [401, { error: { code: "usage_limit_reached" } }, false],
+  [403, { error: { code: "forbidden", message: "Access denied" } }, false],
+] as const)("Codex HTTP evidence classifies status %s accurately", async (status, body, expected) => {
+  const evidence = captureQuotaEvidence(
+    async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      }),
+    "openai-codex",
+  );
+  await evidence.fetch("https://chatgpt.com/backend-api/codex/responses");
+  assert.equal(evidence.limited(), expected);
 });
 
 test.each([

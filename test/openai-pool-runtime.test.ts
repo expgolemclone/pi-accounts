@@ -15,7 +15,7 @@ import { test } from "vitest";
 import { AccountStore } from "../src/account-store.js";
 import accountsExtension from "../src/accounts.js";
 import type { AccountProviderAdapter } from "../src/oauth.js";
-import { OPENAI_QUOTA_MESSAGE } from "../src/quota-errors.js";
+import { OPENAI_QUOTA_MESSAGE, OPENAI_WORKPLACE_QUOTA_CODE } from "../src/quota-errors.js";
 import { type OpenAIPoolCandidate, OpenAISelection } from "../src/shared-selection.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
@@ -67,12 +67,24 @@ type RequestRecord = {
   authorization: string | null;
   accountId: string | null;
 };
+type FixtureOptions = {
+  includeSecond?: boolean;
+  builtinCredentials?: InMemoryCredentialStore;
+  errorResponse?: (
+    provider: OpenAIPoolCandidate["provider"],
+    account: string,
+    requestCount: number,
+  ) => Response | undefined | Promise<Response | undefined>;
+};
+
 async function fixture(
-  initial: OpenAIPoolCandidate,
+  initial: OpenAIPoolCandidate | null,
   modelProvider: OpenAIPoolCandidate["provider"],
   limited: ReadonlySet<string>,
-  includeSecond = false,
+  options: boolean | FixtureOptions = false,
 ) {
+  const resolved: FixtureOptions = typeof options === "boolean" ? { includeSecond: options } : options;
+  const includeSecond = resolved.includeSecond ?? false;
   const directory = await mkdtemp(join(tmpdir(), "accounts-pool-runtime-"));
   const store = new AccountStore(new FileAccountStorageBackend(join(directory, "accounts.json")));
   await store.write({
@@ -92,6 +104,8 @@ async function fixture(
     const provider = new URL(request.url).host === "chatgpt.com" ? "openai-codex" : "openai";
     const account = provider === "openai-codex" ? "z" : (authorization ?? "").replace("Bearer offline-", "");
     requests.push({ provider, account, authorization, accountId: request.headers.get("chatgpt-account-id") });
+    const custom = await resolved.errorResponse?.(provider, account, requests.length);
+    if (custom) return custom;
     if (limited.has(`${provider}:${account}`)) {
       const error =
         provider === "openai"
@@ -146,7 +160,7 @@ async function fixture(
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
+    credentials: resolved.builtinCredentials ?? new InMemoryCredentialStore(),
     modelsStore: new InMemoryModelsStore(),
     modelsPath: null,
     refreshOnCreate: false,
@@ -237,6 +251,116 @@ test("quota sweeps every OpenAI and Codex account once and then stops", async ()
       2,
     );
     assert.equal(h.session.isIdle, true);
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("default selection dispatches an openai-codex model to built-in openai login when Codex has no built-in login", async () => {
+  const builtinCredentials = new InMemoryCredentialStore();
+  await builtinCredentials.modify("openai", async () => ({ type: "api_key", key: "offline-builtin-openai" }));
+  const h = await fixture(null, "openai-codex", new Set(), { builtinCredentials });
+  try {
+    await h.session.prompt("use default openai fallback");
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0]?.provider, "openai");
+    assert.equal(h.requests[0]?.authorization, "Bearer offline-builtin-openai");
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("deactivated_workspace on Codex triggers automatic pool recovery", async () => {
+  const h = await fixture({ provider: "openai-codex", account: "z" }, "openai-codex", new Set(), {
+    errorResponse: (provider) =>
+      provider === "openai-codex"
+        ? new Response(JSON.stringify({ detail: { code: "deactivated_workspace" } }), {
+            status: 402,
+            headers: { "content-type": "application/json" },
+          })
+        : undefined,
+  });
+  try {
+    await h.session.prompt("recover from deactivated workspace");
+    assert.deepEqual(
+      h.requests.map(({ provider, account }) => `${provider}:${account}`),
+      ["openai-codex:z", "openai:a"],
+    );
+    assert.deepEqual(h.probes, [{ provider: "openai", account: "a" }]);
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("workplace individual usage limit on OpenAI triggers automatic pool recovery", async () => {
+  const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(), {
+    errorResponse: (provider) =>
+      provider === "openai"
+        ? new Response(
+            JSON.stringify({
+              error: { code: OPENAI_WORKPLACE_QUOTA_CODE, message: "Workspace individual limit exceeded" },
+            }),
+            {
+              status: 429,
+              headers: { "content-type": "application/json" },
+            },
+          )
+        : undefined,
+  });
+  try {
+    await h.session.prompt("recover from workplace limit");
+    assert.deepEqual(
+      h.requests.map(({ provider, account }) => `${provider}:${account}`),
+      ["openai:a", "openai-codex:z"],
+    );
+    assert.deepEqual(h.probes, [{ provider: "openai-codex", account: "z" }]);
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("queued followUp sent during streaming does not suppress quota recovery", async () => {
+  let markFirstInFlight!: () => void;
+  const firstInFlight = new Promise<void>((resolve) => {
+    markFirstInFlight = resolve;
+  });
+  let releaseFirstError!: () => void;
+  const firstErrorReleased = new Promise<void>((resolve) => {
+    releaseFirstError = resolve;
+  });
+  const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(), {
+    errorResponse: async (provider, _account, count) => {
+      if (provider === "openai" && count === 1) {
+        markFirstInFlight();
+        await firstErrorReleased;
+        return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return undefined;
+    },
+  });
+  try {
+    const firstTurn = h.session.prompt("first turn");
+    await firstInFlight;
+    await h.session.prompt("queued follow-up", { streamingBehavior: "followUp" });
+    releaseFirstError();
+    await firstTurn;
+    assert.deepEqual(
+      h.requests.map(({ provider, account }) => `${provider}:${account}`),
+      ["openai:a", "openai-codex:z"],
+    );
+    assert.deepEqual(h.probes, [{ provider: "openai-codex", account: "z" }]);
+    assert.equal((await h.selection.ensure()).provider, "openai-codex");
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
     assert.deepEqual(h.errors, []);
   } finally {
     await h.cleanup();
