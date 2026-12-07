@@ -11,6 +11,7 @@ export type ProviderSessionState = {
   activationRequest: number;
   result?: EnsureActiveProviderAuthResult;
   appliedIdentity?: string;
+  appliedSharedRevision?: string;
   abortTurn: boolean;
   syncTask?: Promise<EnsureActiveProviderAuthResult>;
   pendingSync?: Promise<EnsureActiveProviderAuthResult>;

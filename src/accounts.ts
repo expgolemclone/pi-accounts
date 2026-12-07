@@ -230,6 +230,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       let selectionError = owner.environmentError ?? (owner.environmentAccount === undefined ? owner.error : undefined);
       let selectedAccount = owner.environmentAccount ?? owner.selections[providerId] ?? null;
       let sharedRevision: string | undefined;
+      let poolPeerActive = false;
       if (isOpenAIPoolProvider(providerId)) {
         try {
           if (hasEnvironmentSelection(owner)) {
@@ -238,6 +239,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
           const shared = await sharedSelection.ensure(signal);
           if (!current()) return replacement();
           selectedAccount = shared.account !== null && shared.provider === providerId ? shared.account : null;
+          poolPeerActive = shared.account !== null && shared.provider !== providerId;
           sharedRevision = shared.revision;
           selectionError = undefined;
         } catch (error) {
@@ -246,7 +248,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       }
       let result = selectionError
         ? await coordinator.forceFailClosed(ctx, "unknown", new Error(selectionError))
-        : await coordinator.ensureActive(ctx, store, selectedAccount, Date.now(), signal);
+        : await coordinator.ensureActive(ctx, store, selectedAccount, Date.now(), signal, poolPeerActive);
       if (isOpenAIPoolProvider(providerId) && sharedRevision && result.status !== "error" && current()) {
         const latestShared = readSharedSelection(await store.readAsync(signal));
         if (latestShared?.revision !== sharedRevision) return syncProvider(providerId, ctx, owner, ownerSignal, model);
@@ -275,6 +277,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       if (!current()) return replacement();
       coordinator.publishCredentialOffer(ctx, result, identity ?? "");
       provider.result = result;
+      if (sharedRevision) provider.appliedSharedRevision = sharedRevision;
       updateStatus(ctx, owner.providers, adapters, model, hasEnvironmentSelection(owner));
       return result;
     })();
@@ -675,15 +678,31 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     if (!providerId) return;
     const owner = sessionOwners.get(ctx.sessionManager);
     if (!owner) return;
-    const targetIds: AccountProviderId[] = isOpenAIPoolProvider(providerId)
+    const poolRequest = isOpenAIPoolProvider(providerId);
+    const targetIds: AccountProviderId[] = poolRequest
       ? openaiPoolProviders.map((provider) => provider.id)
       : [providerId];
+    let latestSharedRevision: string | undefined;
+    if (poolRequest && !hasEnvironmentSelection(owner)) {
+      try {
+        latestSharedRevision = readSharedSelection(store.readSnapshot())?.revision;
+      } catch {
+        // Storage errors will surface during before_agent_start.
+      }
+    }
     // Pi validates authentication before before_agent_start. Join pending activation
-    // here so a first prompt can use a named account even without a built-in login.
+    // and adopt cross-process OpenAI pool changes before Pi touches auth.json.
     for (const id of targetIds) {
       const provider = owner.providers.get(id);
-      if (provider && (!provider.started || provider.pendingSync)) {
+      if (!provider) continue;
+      if (!provider.started || provider.pendingSync) {
         await waitForCurrentProvider(id, owner);
+      } else if (
+        poolRequest &&
+        latestSharedRevision !== undefined &&
+        provider.appliedSharedRevision !== latestSharedRevision
+      ) {
+        await syncProvider(id, ctx, owner);
       }
     }
   });
@@ -1174,7 +1193,7 @@ function updateStatus(
     return;
   }
   const resolved = isOpenAIPoolProvider(providerId)
-    ? resolveOpenAIPoolStatusResult(providers, providerId)
+    ? resolveOpenAIPoolStatusResult(providers, providerId, fromEnvironment)
     : (() => {
         const result = providers.get(providerId)?.result;
         return result ? { providerId, result } : undefined;
@@ -1208,13 +1227,15 @@ function statusProviderLabel(
 function resolveOpenAIPoolStatusResult(
   providers: ReadonlyMap<AccountProviderId, ProviderSessionState>,
   currentProviderId: OpenAIPoolProviderId,
+  fromEnvironment: boolean,
 ): { providerId: OpenAIPoolProviderId; result: EnsureActiveProviderAuthResult } | undefined {
   const current = providers.get(currentProviderId)?.result;
-  if (current?.status === "error") return { providerId: currentProviderId, result: current };
+  if (fromEnvironment && current?.status === "error") return { providerId: currentProviderId, result: current };
   for (const id of OPENAI_POOL_PROVIDERS) {
     const result = providers.get(id)?.result;
     if (result?.status === "active") return { providerId: id, result };
   }
+  if (current?.status === "error") return { providerId: currentProviderId, result: current };
   for (const id of OPENAI_POOL_PROVIDERS) {
     const result = providers.get(id)?.result;
     if (result?.status === "error") return { providerId: id, result };

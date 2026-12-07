@@ -366,3 +366,48 @@ test("queued followUp sent during streaming does not suppress quota recovery", a
     await h.cleanup();
   }
 });
+
+test("active Codex pool account dispatches an openai model without refreshing an expired built-in openai auth.json entry", async () => {
+  const builtinCredentials = new InMemoryCredentialStore();
+  await builtinCredentials.modify("openai", async () => ({
+    type: "oauth",
+    access: "expired-builtin-openai-access",
+    refresh: "invalidated-builtin-openai-refresh",
+    expires: 1,
+  }));
+  const h = await fixture({ provider: "openai-codex", account: "z" }, "openai", new Set(), { builtinCredentials });
+  try {
+    await h.session.prompt("cross-provider dispatch with broken built-in openai oauth");
+    assert.deepEqual(
+      h.requests.map(({ provider, account }) => `${provider}:${account}`),
+      ["openai-codex:z"],
+    );
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("cross-process switch from default to Codex updates inactive openai runtime auth before Pi validates auth.json", async () => {
+  const builtinCredentials = new InMemoryCredentialStore();
+  await builtinCredentials.modify("openai", async () => ({
+    type: "oauth",
+    access: "expired-builtin-openai-access",
+    refresh: "invalidated-builtin-openai-refresh",
+    expires: 1,
+  }));
+  const h = await fixture(null, "openai", new Set(), { builtinCredentials });
+  try {
+    await h.selection.select({ provider: "openai-codex", account: "z" });
+    await h.session.prompt("adopt cross-process codex selection before auth.json refresh");
+    assert.deepEqual(
+      h.requests.map(({ provider, account }) => `${provider}:${account}`),
+      ["openai-codex:z"],
+    );
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});

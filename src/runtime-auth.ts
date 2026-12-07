@@ -180,6 +180,7 @@ export class RuntimeAuthCoordinator {
     selectedAccount: string | null,
     now = Date.now(),
     ownerSignal?: AbortSignal,
+    poolPeerActive = false,
   ): Promise<EnsureActiveProviderAuthResult> {
     this.clearCredentialOffer();
     const operation = this.overlay.beginOperation();
@@ -205,7 +206,7 @@ export class RuntimeAuthCoordinator {
     if (selectedAccount === null) {
       this.availableModelIds = undefined;
       try {
-        await this.restoreDefault(ctx, operation, refreshSignal, ownerSignal ?? refreshSignal);
+        await this.restoreDefault(ctx, operation, refreshSignal, ownerSignal ?? refreshSignal, poolPeerActive);
         return { status: "inactive", providerId: this.provider.id };
       } catch (error) {
         if (!this.overlay.isCurrent(operation)) {
@@ -500,8 +501,26 @@ export class RuntimeAuthCoordinator {
     operation: number,
     signal: AbortSignal,
     ownerSignal: AbortSignal,
+    poolPeerActive = false,
   ): Promise<void> {
     signal.throwIfAborted();
+    if (poolPeerActive) {
+      if (this.catalogAuthIdentity !== undefined) {
+        await this.refreshModelCatalog(ctx, signal, "default");
+        await this.rebindRefreshedModel(ctx, operation);
+      }
+      if (!this.overlay.isCurrent(operation)) return;
+      const wrap = this.trackRequest?.(ctx, ownerSignal);
+      if (wrap) {
+        this.overlay.apply(ctx, operation, {}, undefined, wrap);
+      } else {
+        this.overlay.remove(ctx, operation);
+      }
+      // Another OpenAI pool provider owns the active named account; keep a local routing sentinel
+      // so Pi never tries to refresh an expired/invalidated built-in auth.json entry before streamSimple.
+      await this.controller.apply(ctx, this.controller.begin(ctx), this.failClosedApiKey);
+      return;
+    }
     await this.controller.clear(ctx);
     signal.throwIfAborted();
     if (this.catalogAuthIdentity !== undefined) {

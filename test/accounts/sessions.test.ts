@@ -1768,10 +1768,10 @@ test("before_agent_start does not abort an active OpenAI pool turn when the inac
     providers: [fakeProvider("openai"), fakeProvider("openai-codex")],
   });
   const { registry } = runtimeHarness(mock);
-  const originalRemove = registry.runtime.removeRuntimeApiKey.bind(registry.runtime);
-  registry.runtime.removeRuntimeApiKey = async (provider: string) => {
-    if (provider === "openai") throw new Error("inactive sibling remove error");
-    return originalRemove(provider);
+  const originalSet = registry.runtime.setRuntimeApiKey.bind(registry.runtime);
+  registry.runtime.setRuntimeApiKey = async (provider: string, key: string) => {
+    if (provider === "openai") throw new Error("inactive sibling set error");
+    return originalSet(provider, key);
   };
   let aborts = 0;
   const { ctx, statuses } = createMockContext({
