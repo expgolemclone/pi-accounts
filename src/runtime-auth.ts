@@ -168,7 +168,7 @@ export class RuntimeAuthCoordinator {
   constructor(
     readonly provider: AccountProviderAdapter,
     private readonly failClosedApiKey = RUNTIME_FAIL_CLOSED_API_KEY,
-    private readonly trackRequest?: (ctx: ExtensionContext, signal: AbortSignal) => StreamWrapper | undefined,
+    private readonly wrapStream?: StreamWrapper,
   ) {
     this.controller = new RuntimeApiKeyController(provider.id);
     this.overlay = new RuntimeProviderOverlay(provider, failClosedApiKey);
@@ -206,7 +206,7 @@ export class RuntimeAuthCoordinator {
     if (selectedAccount === null) {
       this.availableModelIds = undefined;
       try {
-        await this.restoreDefault(ctx, operation, refreshSignal, ownerSignal ?? refreshSignal, poolPeerActive);
+        await this.restoreDefault(ctx, operation, refreshSignal, poolPeerActive);
         return { status: "inactive", providerId: this.provider.id };
       } catch (error) {
         if (!this.overlay.isCurrent(operation)) {
@@ -354,15 +354,7 @@ export class RuntimeAuthCoordinator {
     try {
       refreshSignal.throwIfAborted();
       let availableModelIds = readAvailableModelIds(credential);
-      if (
-        !this.overlay.apply(
-          ctx,
-          operation,
-          auth,
-          availableModelIds,
-          this.trackRequest?.(ctx, ownerSignal ?? refreshSignal),
-        )
-      ) {
+      if (!this.overlay.apply(ctx, operation, auth, availableModelIds, this.wrapStream)) {
         return { status: "inactive", providerId: this.provider.id };
       }
       const applied = await this.controller.apply(ctx, runtimeOverride, runtimeApiKey);
@@ -500,7 +492,6 @@ export class RuntimeAuthCoordinator {
     ctx: ExtensionContext,
     operation: number,
     signal: AbortSignal,
-    ownerSignal: AbortSignal,
     poolPeerActive = false,
   ): Promise<void> {
     signal.throwIfAborted();
@@ -510,9 +501,8 @@ export class RuntimeAuthCoordinator {
         await this.rebindRefreshedModel(ctx, operation);
       }
       if (!this.overlay.isCurrent(operation)) return;
-      const wrap = this.trackRequest?.(ctx, ownerSignal);
-      if (wrap) {
-        this.overlay.apply(ctx, operation, {}, undefined, wrap);
+      if (this.wrapStream) {
+        this.overlay.apply(ctx, operation, {}, undefined, this.wrapStream);
       } else {
         this.overlay.remove(ctx, operation);
       }
@@ -528,8 +518,7 @@ export class RuntimeAuthCoordinator {
       await this.rebindRefreshedModel(ctx, operation);
     }
     if (!this.overlay.isCurrent(operation)) return;
-    const wrap = this.trackRequest?.(ctx, ownerSignal);
-    if (!wrap) {
+    if (!this.wrapStream) {
       this.overlay.remove(ctx, operation);
       return;
     }
@@ -537,7 +526,7 @@ export class RuntimeAuthCoordinator {
     const hasBuiltin = await hasBuiltinProviderAuth(ctx, this.provider, signal, this.overlay, operation);
     signal.throwIfAborted();
     if (!this.overlay.isCurrent(operation)) return;
-    this.overlay.apply(ctx, operation, {}, undefined, wrap);
+    this.overlay.apply(ctx, operation, {}, undefined, this.wrapStream);
     if (!hasBuiltin) {
       // Keep Pi's early configured-auth guard traversable so another process can
       // replace an unconfigured built-in selection before the next request.

@@ -531,7 +531,7 @@ test("unrelated native errors retain normal Pi retries and never create cooldown
   });
 });
 
-test("Escape during verification cancels the probe and never publishes or queues continue", async () => {
+test("Escape during verification cancels the probe but not subsequent manual compaction", async () => {
   let entered!: () => void;
   const started = new Promise<void>((resolve) => {
     entered = resolve;
@@ -539,7 +539,7 @@ test("Escape during verification cancels the probe and never publishes or queues
   let requests = 0;
   const h = await fixture(
     async () => {
-      requests++;
+      if (++requests !== 2) return completed("offline summary");
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (_store, _adapter, _ctx, _model, _name, _credential, signal) => {
@@ -551,12 +551,14 @@ test("Escape during verification cancels the probe and never publishes or queues
     },
   );
   await use(h, async ({ session, manager, selection }) => {
+    await session.prompt("seed context");
     const run = session.prompt("cancel verification");
     await started;
     await session.abort();
     await run;
-    assert.equal(requests, 1);
+    assert.equal(requests, 2);
     assert.equal((await selection.ensure()).account, "a");
+    assert.match((await session.compact()).summary, /offline summary/);
     assert.equal(
       manager
         .getEntries()

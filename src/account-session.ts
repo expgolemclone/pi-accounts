@@ -31,7 +31,7 @@ export class SessionSelectionOwner {
 
   constructor(
     readonly context: ExtensionContext,
-    coordinators: Iterable<RuntimeAuthCoordinator>,
+    createCoordinators: (signal: AbortSignal) => RuntimeAuthCoordinator[],
     readonly environmentAccount?: string,
     readonly environmentError?: string,
   ) {
@@ -39,7 +39,7 @@ export class SessionSelectionOwner {
     this.sessionManager = context.sessionManager as SessionSelectionOwner["sessionManager"];
     this.sessionId = context.sessionManager.getSessionId();
     this.providers = new Map(
-      [...coordinators].map((coordinator) => [
+      createCoordinators(this.signal).map((coordinator) => [
         coordinator.provider.id,
         { coordinator, selectionRevision: 0, activationRequest: 0, abortTurn: false, started: false },
       ]),

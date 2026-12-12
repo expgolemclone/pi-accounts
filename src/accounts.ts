@@ -185,14 +185,18 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     const environment = readEnvironmentAccount();
     const owner = new SessionSelectionOwner(
       ctx,
-      providers.map(
-        (provider) =>
-          new RuntimeAuthCoordinator(
-            provider,
-            RUNTIME_FAIL_CLOSED_API_KEY,
-            isOpenAIPoolProvider(provider.id) ? (ctx, signal) => openaiRequests?.wrap(ctx, signal) : undefined,
-          ),
-      ),
+      (signal) => {
+        // The installed stream outlives every individual activation and request.
+        const wrap = openaiRequests?.wrap(ctx, signal);
+        return providers.map(
+          (provider) =>
+            new RuntimeAuthCoordinator(
+              provider,
+              RUNTIME_FAIL_CLOSED_API_KEY,
+              isOpenAIPoolProvider(provider.id) ? wrap : undefined,
+            ),
+        );
+      },
       environment.account,
       environment.error,
     );

@@ -122,7 +122,10 @@ async function fixture(
   const openai = (await import(openaiId)) as ProviderStreams;
   const codex = (await import(codexId)) as ProviderStreams;
   const eventBus = createEventBus();
-  const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+  const settings = SettingsManager.inMemory({
+    retry: { enabled: false },
+    compaction: { enabled: false, keepRecentTokens: 0 },
+  });
   const loader = new DefaultResourceLoader({
     cwd: directory,
     agentDir: directory,
@@ -195,10 +198,43 @@ async function fixture(
   };
 }
 
-test.each([
+const routes = [
   { source: "openai", initial: { provider: "openai", account: "a" }, target: "openai-codex", targetAccount: "z" },
   { source: "openai-codex", initial: { provider: "openai-codex", account: "z" }, target: "openai", targetAccount: "a" },
-] as const)(
+] as const;
+
+test.each(routes)(
+  "Pi compacts and retries an overflow routed from $source to $target",
+  async ({ source, target, targetAccount }) => {
+    const h = await fixture({ provider: target, account: targetAccount }, source, new Set(), {
+      errorResponse: (_provider, _account, count) => {
+        if (count === 2) {
+          return new Response(JSON.stringify({ error: { message: "maximum context length exceeded" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      },
+    });
+    try {
+      await h.session.prompt("seed context");
+      assert.equal(h.session.model?.provider, source);
+      h.session.setAutoCompactionEnabled(true);
+      const level = h.session.thinkingLevel;
+      await h.session.prompt("overflow on the other provider");
+      assert.equal(h.manager.getEntries().filter((entry) => entry.type === "compaction").length, 1);
+      assert.ok(h.requests.every((request) => request.provider === target));
+      assert.equal(h.session.thinkingLevel, level);
+      assert.equal(h.session.getLastAssistantText(), "pool-ok");
+      assert.deepEqual(h.probes, []);
+      assert.deepEqual(h.errors, []);
+    } finally {
+      await h.cleanup();
+    }
+  },
+);
+
+test.each(routes)(
   "quota auto-continues across providers from $source to $target through native streams",
   async ({ source, initial, target, targetAccount }) => {
     const h = await fixture(initial, source, new Set([`${initial.provider}:${initial.account}`]));

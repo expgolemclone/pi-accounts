@@ -1,5 +1,7 @@
 import {
   type Api,
+  isContextOverflow,
+  isRecoverableLength,
   lazyStream,
   type Model,
   type ModelAuth,
@@ -31,8 +33,7 @@ type SessionRequests = {
   sent?: string;
   compactionFailed?: boolean;
   sweep?: string;
-  wrapper?: StreamWrapper;
-  wrapperSignal?: AbortSignal;
+  route?: { source: string; target: Model<Api> };
 };
 
 /** Request-local dispatch; never recursively calls modelRegistry.stream or mutates a stream already sent. */
@@ -144,9 +145,7 @@ export class OpenAIRequests {
   }
 
   wrap(ctx: ExtensionContext, ownerSignal: AbortSignal): StreamWrapper {
-    const cachedSession = this.session(ctx);
-    if (cachedSession.wrapper && cachedSession.wrapperSignal === ownerSignal) return cachedSession.wrapper;
-    const wrapper: StreamWrapper = (stream) => (model, context, options) => {
+    return (stream) => (model, context, options) => {
       if (!isNativePoolModel(model)) {
         return stream(model, context, options);
       }
@@ -191,6 +190,9 @@ export class OpenAIRequests {
         if (!dispatch) {
           throw new Error(`Shared OpenAI target stream for "${ready.targetProvider}" is unavailable.`);
         }
+        if (options?.signal && options.signal === ctx.signal) {
+          session.route = crossProvider ? { source: model.provider, target: ready.targetModel } : undefined;
+        }
         const account = ready.selection.account;
         const credential = ready.credential;
         if (account !== null && credential?.type === "oauth") {
@@ -215,9 +217,6 @@ export class OpenAIRequests {
         return dispatch(ready.targetModel, context, next);
       });
     };
-    cachedSession.wrapper = wrapper;
-    cachedSession.wrapperSignal = ownerSignal;
-    return wrapper;
   }
 
   registerLifecycle(): void {
@@ -227,6 +226,27 @@ export class OpenAIRequests {
         return;
       }
       this.cancel(ctx, true);
+    });
+    this.pi.on("agent_end", async ({ messages }, ctx) => {
+      const session = this.sessions.get(ctx.sessionManager);
+      if (!session?.route) return;
+      const { source, target } = session.route;
+      session.route = undefined;
+      const last = messages.at(-1);
+      if (
+        ctx.model?.provider !== source ||
+        ctx.model.id !== target.id ||
+        last?.role !== "assistant" ||
+        last.provider !== target.provider ||
+        last.model !== target.id ||
+        !(isContextOverflow(last, target.contextWindow) || isRecoverableLength(last, target.maxTokens)) ||
+        this.pi.getSettings().compaction?.enabled === false
+      )
+        return;
+      // Pi only recovers a failed request on the current model. Keep the physical
+      // response intact and let Pi compact and retry with its actual limits.
+      const level = this.pi.getThinkingLevel();
+      if (await this.pi.setModel(target)) this.pi.setThinkingLevel(level);
     });
     this.pi.on("agent_settled", (_event, ctx) => {
       const session = this.sessions.get(ctx.sessionManager);

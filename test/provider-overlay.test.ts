@@ -60,11 +60,7 @@ async function fixture(id: AccountProviderId = "github-copilot") {
     },
   };
   const { ctx } = createMockContext({ modelRegistry: registry, sessionManager: SessionManager.inMemory() });
-  const coordinator = new RuntimeAuthCoordinator(
-    adapter,
-    undefined,
-    id === "openai" ? () => (stream) => stream : undefined,
-  );
+  const coordinator = new RuntimeAuthCoordinator(adapter, undefined, id === "openai" ? (stream) => stream : undefined);
   return { registry, model, builtin, store, adapter, ctx, coordinator };
 }
 

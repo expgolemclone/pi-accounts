@@ -33,6 +33,7 @@ test("accounts registers only the interactive /accounts command and lifecycle ho
   assert.deepEqual([...mock.commands.keys()].sort(), ["accounts"]);
   assert.deepEqual([...mock.events.keys()].sort(), [
     "agent_before_settle",
+    "agent_end",
     "agent_settled",
     "before_agent_start",
     "input",
