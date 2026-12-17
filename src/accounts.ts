@@ -803,11 +803,18 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Open the interactive OAuth and API key account manager",
-    handler: async (_args: string, ctx: ExtensionCommandContext) => {
+    description: "Manage OAuth and API key accounts. Use /accounts drive for encrypted Google Drive sharing.",
+    getArgumentCompletions: (prefix: string) =>
+      "drive".startsWith(prefix) ? [{ value: "drive", label: "drive — Share OpenAI logins via Google Drive" }] : null,
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
       const menuOwner = getMenuOwner(owner);
       if (!menuOwner.isCurrent()) return;
+      if (args.trim() === "drive") {
+        const { showDriveMenu } = await import("./drive/menu.js");
+        if (menuOwner.isCurrent()) await showDriveMenu(ctx, store, menuOwner.signal);
+        return;
+      }
       const { showAccountsMenu } = await import("./account-menu.js");
       if (!menuOwner.isCurrent()) return;
       await showAccountsMenu(
@@ -867,10 +874,13 @@ async function loginAccount(
   }
   const state = await store.readProviderAsync(adapter.id);
   if (!isCurrent()) return;
-  if (getOwnCredential(state.accounts, parsed.name)) {
+  const existing = getOwnCredential(state.accounts, parsed.name);
+  if (existing) {
     const confirmed = await ctx.ui.confirm(
       "Replace account",
-      `${adapter.displayName} account "${parsed.name}" already exists. Replace it?`,
+      existing.piAccountsDrive === undefined
+        ? `${adapter.displayName} account "${parsed.name}" already exists. Replace it?`
+        : `Replace "${parsed.name}" on this PC only? The Google Drive login will remain unchanged.`,
     );
     if (!confirmed || !isCurrent()) return;
   }

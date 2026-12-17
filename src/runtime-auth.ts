@@ -138,10 +138,18 @@ export async function refreshStoredAccountCredential(
       }
       if (current?.type !== "oauth" || current.expires > now + REFRESH_SKEW_MS) return latest;
       signal.throwIfAborted();
-      const refreshed = await resolveProviderOAuth(provider, ctx).refresh(
-        current,
-        AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS),
-      );
+      const refresh = (credential: OAuthCredential) =>
+        resolveProviderOAuth(provider, ctx).refresh(credential, AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS));
+      const refreshed =
+        current.piAccountsDrive === undefined
+          ? await refresh(current)
+          : await (await import("./drive/refresh.js")).refreshDriveAccount(
+              current.piAccountsDrive,
+              providerId,
+              name,
+              now + REFRESH_SKEW_MS,
+              refresh,
+            );
       const credential =
         isOpenAIPoolProvider(provider.id) && current.piAccountsGeneration
           ? { ...refreshed, piAccountsGeneration: current.piAccountsGeneration }

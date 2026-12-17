@@ -213,10 +213,13 @@ export async function showAccountsMenu(
       if (!option) return false;
       const latest = await store.readProviderAsync(option.adapter.id);
       if (!isCurrent()) return true;
-      if (!getOwnCredential(latest.accounts, option.accountName)) continue;
+      const credential = getOwnCredential(latest.accounts, option.accountName);
+      if (!credential) continue;
       const confirmed = await ctx.ui.confirm(
         "Remove account",
-        `Remove ${option.adapter.displayName} account "${option.accountName}"?`,
+        credential.piAccountsDrive === undefined
+          ? `Remove ${option.adapter.displayName} account "${option.accountName}"?`
+          : `Remove ${option.adapter.displayName} account "${option.accountName}" from this PC? The Google Drive copy will remain.`,
         { signal: owner.signal },
       );
       if (confirmed && isCurrent()) {
