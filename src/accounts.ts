@@ -18,6 +18,7 @@ import {
   type StoredCredential,
 } from "./account-store.js";
 import { registerAccountsProtocol } from "./accounts-protocol.js";
+import { completeDriveCommand } from "./drive/actions.js";
 import {
   type AccountProviderAdapter,
   type AccountProviderId,
@@ -804,15 +805,15 @@ function createAccountCommand(
 ) {
   return {
     description: "Manage OAuth and API key accounts. Use /accounts drive to share OpenAI logins via Google Drive.",
-    getArgumentCompletions: (prefix: string) =>
-      "drive".startsWith(prefix) ? [{ value: "drive", label: "drive — Share OpenAI logins via Google Drive" }] : null,
+    getArgumentCompletions: completeDriveCommand,
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
       const menuOwner = getMenuOwner(owner);
       if (!menuOwner.isCurrent()) return;
-      if (args.trim() === "drive") {
-        const { showDriveMenu } = await import("./drive/menu.js");
-        if (menuOwner.isCurrent()) await showDriveMenu(ctx, store, menuOwner.signal);
+      const command = args.trim().replace(/\s+/g, " ");
+      if (command === "drive" || command.startsWith("drive ")) {
+        const { runDriveCommand } = await import("./drive/menu.js");
+        if (menuOwner.isCurrent()) await runDriveCommand(command, ctx, store, menuOwner.signal);
         return;
       }
       const { showAccountsMenu } = await import("./account-menu.js");

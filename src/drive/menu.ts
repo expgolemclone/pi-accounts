@@ -1,70 +1,73 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AccountStore } from "../account-store.js";
-import { getPoolCredential, poolCandidateKey } from "../shared-selection.js";
+import { poolCandidateKey } from "../shared-selection.js";
 import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "./accounts.js";
+import { DELETE_ALL, DOWNLOAD, driveActions, UPLOAD } from "./actions.js";
 import { DriveError } from "./files.js";
 
-const SHARE = "Share OpenAI logins from this PC";
-const LINK = "Add logins from Google Drive";
-const STOP = "Stop sharing a Google Drive login";
+const STOP = "Stop sharing one login";
+const STATUS = "accounts-drive";
 
-export async function showDriveMenu(ctx: ExtensionCommandContext, store: AccountStore, signal: AbortSignal) {
-  if (signal.aborted) return;
-  if (!ctx.hasUI) {
-    ctx.ui.notify("/accounts drive requires interactive UI.", "error");
-    return;
-  }
+export async function runDriveCommand(
+  command: string,
+  ctx: ExtensionCommandContext,
+  store: AccountStore,
+  signal: AbortSignal,
+) {
   const notify = (message: string, level: "info" | "error" = "info") => {
     if (!signal.aborted) ctx.ui.notify(message, level);
   };
+  if (signal.aborted) return;
+  if (!ctx.hasUI) return notify("/accounts drive requires interactive UI.", "error");
   try {
-    const choice = await ctx.ui.select("Google Drive · private app data via gws", [SHARE, LINK, STOP], { signal });
-    if (!choice || signal.aborted) return;
-    if (choice === SHARE) {
+    const choice =
+      command === "drive"
+        ? await ctx.ui.select(
+            "Google Drive · private app data via gws\nDelete all removes every shared login. Other PCs will need to sign in again.",
+            [DOWNLOAD, UPLOAD, STOP, DELETE_ALL],
+            { signal },
+          )
+        : driveActions.find(({ value }) => value === command)?.label;
+    if (signal.aborted) return;
+    if (!choice && command === "drive") return;
+    if (choice === UPLOAD) {
+      ctx.ui.setStatus(STATUS, "Drive: uploading logins…");
       const selected = await localLogins(store, signal);
       if (!selected.length) return notify("No OpenAI OAuth logins on this PC.");
-      const count = selected.filter(({ credential }) => credential.piAccountsDrive === undefined).length;
-      const confirmed = await ctx.ui.confirm(
-        "Share OpenAI logins?",
-        `Save ${count} new OpenAI / Codex login(s) and finish pending shares. Tokens are stored as plain JSON in the current gws account's private Drive app data. Refresh requires Drive.`,
-        { signal },
-      );
-      if (!confirmed || signal.aborted) return;
       const { shared, conflicts } = await shareLogins(store, selected, signal);
-      notify(
-        `Shared ${shared} login(s). Skipped ${conflicts} conflicting or unavailable login(s). Use /accounts drive on the other PC.`,
+      return notify(
+        `Uploaded ${shared}. Already shared: ${selected.length - shared - conflicts}. Skipped: ${conflicts}.`,
       );
-      return;
     }
+    if (choice !== DOWNLOAD && choice !== DELETE_ALL && choice !== STOP) {
+      return notify("Use /accounts drive upload, download or delete all.", "error");
+    }
+    ctx.ui.setStatus(STATUS, "Drive: reading logins…");
     const logins = await sharedLogins(signal);
     if (signal.aborted) return;
-    if (!logins.length)
-      return notify("No shared logins. Use the same Google account and gws OAuth app as the sharing PC.");
-    if (choice === LINK) {
-      const confirmed = await ctx.ui.confirm(
-        "Add shared logins?",
-        `Add up to ${logins.length} OpenAI / Codex logins. Existing accounts and selections will not be replaced.`,
-        { signal },
-      );
-      if (!confirmed || signal.aborted) return;
+    if (!logins.length) return notify("No shared logins in Google Drive.");
+    if (choice === DOWNLOAD) {
       const { added, conflicts } = await linkLogins(store, logins, signal);
-      notify(`Added ${added} login(s). Skipped ${conflicts} name conflict(s). Select a login with /accounts.`);
-    } else if (choice === STOP) {
-      const name = await ctx.ui.select("Stop sharing", logins.map(poolCandidateKey), { signal });
-      const login = logins.find((item) => poolCandidateKey(item) === name);
-      if (!login || signal.aborted) return;
-      const keepLocal = getPoolCredential(await store.readAsync(signal), login)?.piAccountsDrive === login.id;
-      const confirmed = await ctx.ui.confirm(
-        keepLocal ? "Make this login local again?" : "Permanently delete the Drive copy?",
-        `${keepLocal ? "Keep this login on this PC and remove it from Drive." : "This PC is not linked. Delete only the Drive copy."} Other linked PCs will need to sign in again for ${name}. Existing access tokens are not revoked.`,
-        { signal },
-      );
-      if (!confirmed || signal.aborted) return;
-      await stopSharing(store, login, keepLocal, signal);
-      notify(
-        keepLocal ? "Login restored locally and removed from Drive." : "Drive copy deleted. Local accounts unchanged.",
+      return notify(
+        `Downloaded ${added}. Already linked: ${logins.length - added - conflicts}. Name conflicts: ${conflicts}.`,
       );
     }
+    let selected = logins;
+    if (choice === STOP) {
+      const name = await ctx.ui.select(STOP, logins.map(poolCandidateKey), { signal });
+      const login = logins.find((item) => poolCandidateKey(item) === name);
+      if (!login || signal.aborted) return;
+      const confirmed = await ctx.ui.confirm(
+        "Delete this login from Drive?",
+        `Remove ${name} from Drive. If linked here, keep it on this PC. Other linked PCs must sign in again.`,
+        { signal },
+      );
+      if (!confirmed || signal.aborted) return;
+      selected = [login];
+    }
+    ctx.ui.setStatus(STATUS, `Drive: removing ${selected.length} login(s)…`);
+    const { deleted, restored } = await stopSharing(store, selected, signal);
+    notify(`Deleted ${deleted} from Drive. Restored ${restored} locally. Other PCs must sign in again.`);
   } catch (error) {
     notify(
       error instanceof DriveError
@@ -72,5 +75,7 @@ export async function showDriveMenu(ctx: ExtensionCommandContext, store: Account
         : "Google Drive operation failed. Check the private local account files.",
       "error",
     );
+  } finally {
+    ctx.ui.setStatus(STATUS, undefined);
   }
 }

@@ -5,6 +5,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import accountsExtension, { AccountStore, InMemoryAccountStorageBackend } from "../src/accounts.js";
 import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "../src/drive/accounts.js";
+import { DELETE_ALL, DOWNLOAD, UPLOAD } from "../src/drive/actions.js";
 import { type DriveFiles, driveFiles } from "../src/drive/files.js";
 import { refreshDriveAccount } from "../src/drive/refresh.js";
 import { refreshStoredAccountCredential } from "../src/runtime-auth.js";
@@ -72,7 +73,29 @@ async function expiredLogin() {
   return { store, id };
 }
 
-test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON and preserves local choices", async () => {
+function driveCommand(store: AccountStore) {
+  const mock = createMockPi();
+  accountsExtension(mock.pi, { store, providers: [fakeProvider("openai"), fakeProvider("openai-codex")] });
+  const { registry } = runtimeHarness(mock);
+  const command = mock.commands.get("accounts");
+  assert.ok(command);
+  return async (args: string, choice?: string) => {
+    const ui = createInteractiveAccountContext(
+      { modelRegistry: registry },
+      { selections: choice ? [choice] : [], confirms: [false] },
+    );
+    await command.handler(args, ui.ctx);
+    assert.equal(ui.selectCalls.length, args === "drive" ? 1 : 0);
+    assert.equal(ui.confirmCalls.length, 0);
+    assert.doesNotMatch(
+      JSON.stringify([ui.notifications, ui.selectCalls]),
+      /private-api-key|access-|refresh-|client-secret/,
+    );
+    return ui.notifications.at(-1);
+  };
+}
+
+test("one-step Drive transfers share only OpenAI OAuth fields and preserve local accounts and selections", async () => {
   const store = new AccountStore();
   const api = { type: "api_key" as const, key: "private-api-key" };
   const selection = { provider: "openai", account: "personal", revision: "source" };
@@ -95,28 +118,11 @@ test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON 
       anthropic: { accounts: { other: credential("unrelated") } },
     },
   });
-  const mock = createMockPi();
-  accountsExtension(mock.pi, { store, providers: [fakeProvider("openai"), fakeProvider("openai-codex")] });
-  const { registry } = runtimeHarness(mock);
-  const run = async (confirm: boolean) => {
-    const ui = createInteractiveAccountContext(
-      { modelRegistry: registry },
-      {
-        selections: ["Share OpenAI logins from this PC"],
-        confirms: [confirm],
-      },
-    );
-    await mock.commands.get("accounts")?.handler("drive", ui.ctx);
-    assert.doesNotMatch(
-      JSON.stringify([ui.notifications, ui.confirmCalls]),
-      /private-api-key|access-|refresh-|client-secret/,
-    );
-    return ui;
-  };
-  await run(false);
+  const run = driveCommand(store);
+  await run("drive");
   assert.equal(media.size, 0);
-  const result = await run(true);
-  assert.match(result.notifications.at(-1)?.message ?? "", /Shared 2 login/);
+  const result = await run("drive", UPLOAD);
+  assert.match(result?.message ?? "", /Uploaded 2/);
   assert.equal(published.size, 2);
   for (const [id, json] of media) {
     const login = JSON.parse(json);
@@ -128,7 +134,7 @@ test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON 
   assert.deepEqual({ ...store.read().providers.openai.accounts.api }, api);
   assert.equal(store.read().providers.openai.accounts.personal.refresh, "");
   assert.equal(store.read().providers.anthropic.accounts.other.refresh, "refresh-unrelated");
-  await run(true);
+  await run("drive upload");
   assert.equal(published.size, 2);
 
   vi.stubEnv("PI_CODING_AGENT_DIR", mkdtempSync(join(root, "other-")));
@@ -140,7 +146,10 @@ test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON 
   });
   const remote = await sharedLogins(signal);
   assert.equal(remote.find((login) => login.provider === "openai")?.credential.clientId, "client-secret");
-  assert.deepEqual(await linkLogins(target, remote, signal), { added: 1, conflicts: 1 });
+  const other = driveCommand(target);
+  const downloaded = await other("drive download");
+  assert.match(downloaded?.message ?? "", /Downloaded 1.*conflicts: 1/);
+  await other("drive", DOWNLOAD);
   const data = target.read();
   assert.deepEqual(data.sharedSelection, { account: null, revision: "other-pc" });
   assert.deepEqual({ ...data.providers.openai.accounts.personal }, api);
@@ -149,6 +158,19 @@ test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON 
   assert.equal(linked.refresh, "");
   assert.ok(linked.piAccountsGeneration);
   assert.equal(linked.piAccountsDrive, remote.find((login) => login.provider === "openai-codex")?.id);
+
+  for (const arg of ["drive delete", "drive delete all extra"]) {
+    assert.equal((await other(arg))?.level, "error");
+    assert.equal(published.size, 2);
+  }
+  media.set("unpublished", "another PC is uploading");
+  const resultDelete = await other("drive delete all");
+  assert.match(resultDelete?.message ?? "", /Deleted 2.*Restored 1/);
+  assert.deepEqual([...media.keys()], ["unpublished"]);
+  assert.equal(claims.size, 0);
+  assert.deepEqual({ ...target.read().providers.openai.accounts.personal }, api);
+  assert.equal(target.read().providers["openai-codex"].accounts.legacy.refresh, "refresh-codex");
+  assert.deepEqual(target.read().sharedSelection, data.sharedSelection);
 });
 
 test("swapped, malformed or mismatched Drive logins fail before OAuth without exposing tokens", async () => {
@@ -273,14 +295,13 @@ test("stopping a share restores only the current grant locally and never deletes
   const other = new AccountStore(new InMemoryAccountStorageBackend());
   await linkLogins(other, [stale], signal);
   await refreshDriveAccount(id, "openai", "work", Date.now(), async () => credential("new"));
-  await assert.rejects(stopSharing(store, stale, true, signal), /updated this login/);
+  await assert.rejects(stopSharing(store, [stale], signal), /updated a login/);
   assert.equal(store.read().providers.openai.accounts.work.piAccountsDrive, id);
   const [current] = await sharedLogins(signal);
   assert.equal(current.credential.refresh, "refresh-new");
-  const update = store.updateProviderAsync.bind(store);
-  vi.spyOn(store, "updateProviderAsync").mockImplementationOnce((provider, mutate, signal, options) =>
+  const update = store.updateAsync.bind(store);
+  vi.spyOn(store, "updateAsync").mockImplementationOnce((mutate, signal, options) =>
     update(
-      provider,
       async (state) => {
         await mutate(state);
         throw new Error("disk full");
@@ -289,16 +310,69 @@ test("stopping a share restores only the current grant locally and never deletes
       options,
     ),
   );
-  await assert.rejects(stopSharing(store, current, true, signal), /disk full/);
+  await assert.rejects(stopSharing(store, [current], signal), /disk full/);
   assert.equal(media.size, 1);
   assert.equal(claims.size, 0);
-  await stopSharing(store, current, true, signal);
+  await stopSharing(store, [current], signal);
   const local = store.read().providers.openai.accounts.work;
   assert.equal(local.refresh, "refresh-new");
   assert.equal(local.piAccountsDrive, undefined);
   assert.deepEqual(await shareLogins(other, await localLogins(other, signal), signal), { shared: 0, conflicts: 1 });
   assert.equal(media.size, 0);
   assert.equal(claims.size, 0);
+});
+
+test("delete all refuses a busy grant, restores all linked grants atomically and can retry a partial deletion", async () => {
+  const { store, id } = await expiredLogin();
+  const selection = { provider: "openai", account: "work", revision: "chosen" };
+  await store.update((data) => {
+    data.sharedSelection = selection;
+    data.providers["openai-codex"] = { accounts: { work: credential("codex") } };
+    return data;
+  });
+  const run = driveCommand(store);
+  await run("drive upload");
+  const remote = await sharedLogins(signal);
+  const busy = remote.find((login) => login.provider === "openai-codex");
+  assert.ok(busy);
+  const keep = store.readSnapshot();
+  claims.add(busy.claim);
+  const blocked = await run("drive delete all");
+  assert.equal(blocked?.level, "error");
+  assert.equal(published.size, 2);
+  assert.deepEqual(store.readSnapshot(), keep);
+  assert.deepEqual([...claims], [busy.claim]);
+  claims.clear();
+
+  await refreshDriveAccount(id, "openai", "work", Date.now(), async () => credential("new"));
+  const remove = driveFiles.remove;
+  const calls = vi.spyOn(driveFiles, "remove").mockImplementation(async (fileId) => {
+    if (fileId === id) throw new Error("offline: refresh-new");
+    await remove(fileId);
+    if (fileId === busy.id) throw new Error("lost acknowledgement");
+  });
+  const partial = await run("drive", DELETE_ALL);
+  assert.equal(partial?.level, "error");
+  assert.match(partial?.message ?? "", /Deleted 1 of 2/);
+  assert.deepEqual([...published], [id]);
+  const local = store.readSnapshot();
+  assert.equal(local.providers.openai.accounts.work.refresh, "refresh-new");
+  assert.equal(local.providers["openai-codex"].accounts.work.refresh, "refresh-codex");
+  assert.equal(local.providers.openai.accounts.work.piAccountsDrive, undefined);
+  assert.equal(local.providers["openai-codex"].accounts.work.piAccountsDrive, undefined);
+  assert.deepEqual(local.sharedSelection, selection);
+  assert.equal(claims.size, 1);
+  calls.mockRestore();
+  await store.updateProvider("openai", (state) => {
+    state.accounts.work = { ...state.accounts.work, ...credential("refreshed-locally") };
+    return state;
+  });
+  const latest = store.readSnapshot();
+  const retried = await run("drive delete all");
+  assert.equal(retried?.level, "info");
+  assert.equal(media.size, 0);
+  assert.equal(claims.size, 0);
+  assert.deepEqual(store.readSnapshot(), latest);
 });
 
 test("provider errors do not expose tokens or allow a second client to retry an ambiguous rotation", async () => {
