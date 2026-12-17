@@ -1,24 +1,26 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { protectPrivatePathSync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
 
 const execute = promisify(execFile);
 const SPACE = "appDataFolder";
-const ACCOUNT_FILE = "pi-accounts-v1.bin";
-const STAGED_FILE = "pi-accounts-staging";
+const ACCOUNT_FILE = "pi-accounts.json";
+const STAGED_FILE = "pi-accounts-staging.json";
+const MIME = "application/json";
 
 export class DriveError extends Error {}
 
 export interface DriveFiles {
   list(staged?: boolean): Promise<string[]>;
   allocate(count: number): Promise<string[]>;
-  read(id: string): Promise<Buffer>;
-  stage(id: string, sealed: Buffer): Promise<void>;
+  read(id: string): Promise<string>;
+  stage(id: string, json: string): Promise<void>;
   publish(id: string): Promise<void>;
   claim(id: string): Promise<boolean>;
-  replace(id: string, sealed: Buffer): Promise<void>;
+  replace(id: string, json: string): Promise<void>;
   remove(id: string): Promise<void>;
 }
 
@@ -38,24 +40,23 @@ function driveFailure(error: unknown): { code?: number; reason?: string } | unde
   }
 }
 
-// gws accepts media only as files. This private working directory never contains a key or plaintext.
 async function request(
   method: string,
   params: Record<string, unknown>,
-  options: { metadata?: Record<string, unknown>; upload?: Buffer; download?: boolean; claim?: boolean } = {},
-): Promise<{ ids?: string[]; files?: { id: string }[]; nextPageToken?: string; media?: Buffer; conflict?: boolean }> {
+  options: { metadata?: Record<string, unknown>; upload?: string; download?: boolean; claim?: boolean } = {},
+): Promise<{ ids?: string[]; files?: { id: string }[]; nextPageToken?: string; media?: string; conflict?: boolean }> {
   const directory = await mkdtemp(join(tmpdir(), "pi-accounts-gws-"));
-  const media = join(directory, "sealed.bin");
   try {
+    protectPrivatePathSync(directory, { directory: true });
     const args = ["drive", "files", method, "--params", JSON.stringify(params)];
     if (options.metadata) args.push("--json", JSON.stringify(options.metadata));
     if (options.upload) {
-      await writeFile(media, options.upload, { flag: "wx", mode: 0o600 });
-      args.push("--upload", "sealed.bin", "--upload-content-type", "application/octet-stream");
+      // gws requires a media file. Never put tokens in process arguments.
+      writePrivateFileSync(join(directory, ACCOUNT_FILE), options.upload);
+      args.push("--upload", ACCOUNT_FILE, "--upload-content-type", MIME);
     }
-    if (options.download) args.push("--output", "sealed.bin");
     const { stdout } = await execute("gws", args, { cwd: directory, windowsHide: true, timeout: 15_000 });
-    if (options.download) return { media: await readFile(media) };
+    if (options.download) return { media: stdout };
     const result = stdout.trim() ? JSON.parse(stdout) : {};
     if (options.metadata && result?.id !== (options.metadata.id ?? params.fileId)) {
       throw new Error("Unconfirmed Google Drive write.");
@@ -115,7 +116,7 @@ export const driveFiles: DriveFiles = {
     if (!media) throw new DriveError("Missing Google Drive data.");
     return media;
   },
-  async stage(id, sealed) {
+  async stage(id, json) {
     await request(
       "create",
       { fields: "id" },
@@ -124,9 +125,9 @@ export const driveFiles: DriveFiles = {
           id: fileId(id),
           name: STAGED_FILE,
           parents: [SPACE],
-          mimeType: "application/octet-stream",
+          mimeType: MIME,
         },
-        upload: sealed,
+        upload: json,
       },
     );
   },
@@ -144,8 +145,8 @@ export const driveFiles: DriveFiles = {
     );
     return !result.conflict;
   },
-  async replace(id, sealed) {
-    await request("update", { fileId: fileId(id), fields: "id" }, { metadata: {}, upload: sealed });
+  async replace(id, json) {
+    await request("update", { fileId: fileId(id), fields: "id" }, { metadata: {}, upload: json });
   },
   async remove(id) {
     await request("delete", { fileId: fileId(id) });

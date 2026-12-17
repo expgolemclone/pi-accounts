@@ -6,7 +6,15 @@ import { readPrivateFileSync, writePrivateFileSync } from "@expgolemclone/pi-pri
 import type { StoredOAuthCredential } from "../account-store.js";
 import type { AccountProviderId } from "../oauth.js";
 import { DriveError, fileId, driveFiles as files } from "./files.js";
-import { cachedCredential, claimCurrent, type DriveAccount, open, pairingKey, seal, transferable } from "./vault.js";
+import {
+  cachedCredential,
+  claimCurrent,
+  parseLogin,
+  readLogin,
+  type SharedLogin,
+  stringifyLogin,
+  transferable,
+} from "./login.js";
 
 // Called under AccountStore's local lock, including during a quota probe.
 export async function refreshDriveAccount(
@@ -17,19 +25,16 @@ export async function refreshDriveAccount(
   refresh: (credential: StoredOAuthCredential) => Promise<StoredOAuthCredential>,
 ): Promise<StoredOAuthCredential> {
   const id = fileId(reference);
-  const key = pairingKey();
   const pending = join(getAgentDir(), `pi-accounts-drive-${id}.pending`);
-  const decode = (bytes: Buffer) => {
-    const record = open(key, id, bytes);
+  const checked = (record: SharedLogin) => {
     if (record.provider !== provider || record.account !== account)
       throw new DriveError("Google Drive login mismatch.");
     return record;
   };
-  const read = async () => decode(await files.read(id));
-  const commit = async (next: DriveAccount, bytes: Buffer) => {
+  const commit = async (next: SharedLogin) => {
     try {
-      await files.replace(id, bytes);
-      if (!(await files.read(id)).equals(bytes)) throw new Error("Unverified rotation.");
+      await files.replace(id, stringifyLogin(next));
+      await readLogin(id, next);
     } catch {
       throw new DriveError("The new login is saved on this PC. Retry here to finish the Google Drive update.");
     }
@@ -37,13 +42,12 @@ export async function refreshDriveAccount(
     if (next.previous) await files.remove(next.previous).catch(() => undefined);
   };
 
-  let current = await read();
+  let current = checked(await readLogin(id));
   if (existsSync(pending)) {
-    const bytes = Buffer.from(readPrivateFileSync(pending), "base64url");
-    const next = decode(bytes);
+    const next = checked(parseLogin(id, readPrivateFileSync(pending)));
     // A lost response may have been followed by another PC's successful refresh. Never roll it back.
     if (current.claim === next.previous) {
-      await commit(next, bytes);
+      await commit(next);
       current = next;
     } else {
       rmSync(pending);
@@ -53,10 +57,10 @@ export async function refreshDriveAccount(
   if (current.credential.expires > expiresBefore) return cachedCredential(id, current.credential);
 
   const [successor] = await files.allocate(1);
-  if (!(await claimCurrent(key, id, current))) {
+  if (!(await claimCurrent(current))) {
     for (const wait of [250, 500, 1000, 2000, 3000]) {
       await delay(wait);
-      const latest = await read();
+      const latest = checked(await readLogin(id));
       if (latest.claim !== current.claim && latest.credential.expires > expiresBefore) {
         return cachedCredential(id, latest.credential);
       }
@@ -71,8 +75,7 @@ export async function refreshDriveAccount(
     throw new DriveError("Google Drive login refresh failed. Sign in again before sharing a replacement.");
   }
   const next = { ...current, credential, previous: current.claim, claim: successor };
-  const bytes = seal(key, id, next);
-  writePrivateFileSync(pending, bytes.toString("base64url"));
-  await commit(next, bytes);
+  writePrivateFileSync(pending, stringifyLogin(next));
+  await commit(next);
   return cachedCredential(id, credential);
 }

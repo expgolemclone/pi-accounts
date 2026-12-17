@@ -7,9 +7,8 @@ import {
   poolCandidateKey,
 } from "../shared-selection.js";
 import { DriveError, fileId, driveFiles as files } from "./files.js";
-import { cachedCredential, claimCurrent, type DriveAccount, open, pairingKey, seal, transferable } from "./vault.js";
+import { cachedCredential, claimCurrent, readLogin, type SharedLogin, stringifyLogin, transferable } from "./login.js";
 
-export type SharedLogin = DriveAccount & { id: string };
 export type LocalLogin = OpenAIPoolCandidate & { credential: StoredOAuthCredential };
 
 export async function localLogins(store: AccountStore, signal: AbortSignal): Promise<LocalLogin[]> {
@@ -19,13 +18,10 @@ export async function localLogins(store: AccountStore, signal: AbortSignal): Pro
 }
 
 export async function sharedLogins(signal: AbortSignal): Promise<SharedLogin[]> {
-  const ids = await files.list();
-  if (!ids.length) return [];
-  const key = pairingKey();
   const logins: SharedLogin[] = [];
-  for (const id of ids) {
+  for (const id of await files.list()) {
     signal.throwIfAborted();
-    logins.push({ id, ...open(key, id, await files.read(id)) });
+    logins.push(await readLogin(id));
   }
   return logins;
 }
@@ -39,9 +35,6 @@ export async function shareLogins(
   const published = new Set(existing.map(({ id }) => id));
   const names = new Set(existing.map(poolCandidateKey));
   signal.throwIfAborted();
-  const key = pairingKey(
-    !existing.length && selected.every(({ credential }) => credential.piAccountsDrive === undefined),
-  );
   let remaining = selected.filter(
     (login) => login.credential.piAccountsDrive === undefined && !names.has(poolCandidateKey(login)),
   ).length;
@@ -61,7 +54,7 @@ export async function shareLogins(
         conflicts++;
         continue;
       }
-      const staged = open(key, id, await files.read(id));
+      const staged = await readLogin(id);
       if (poolCandidateKey(staged) !== poolCandidateKey(login)) throw new DriveError("Staged login mismatch.");
       await files.publish(id);
       shared++;
@@ -74,13 +67,11 @@ export async function shareLogins(
     if (!reserved.length) reserved = await files.allocate(Math.min(remaining, 500) * 2);
     remaining--;
     const [id, claim] = reserved.splice(0, 2);
-    const bytes = seal(key, id, { provider, account, credential: transferable(credential), claim });
+    const record = { id, provider, account, credential: transferable(credential), claim };
     signal.throwIfAborted();
-    await files.stage(id, bytes);
     try {
-      const stored = await files.read(id);
-      if (!stored.equals(bytes)) throw new DriveError("Google Drive upload verification failed.");
-      open(pairingKey(), id, stored);
+      await files.stage(id, stringifyLogin(record));
+      await readLogin(id, record);
       // Keep the staged file undiscoverable until a verified local commit disables local rotation.
       await store.updateProviderAsync(
         provider,
@@ -142,7 +133,7 @@ export async function stopSharing(store: AccountStore, login: SharedLogin, keepL
           if (getOwnCredential(state.accounts, account)?.piAccountsDrive !== id) {
             throw new DriveError("The local login changed. Retry from /accounts drive.");
           }
-          held = await claimCurrent(pairingKey(), id, login);
+          held = await claimCurrent(login);
           if (!held)
             throw new DriveError("Another PC claimed or updated this login. Finish the update there and retry.");
           const local = { ...credential, piAccountsGeneration: randomUUID() };

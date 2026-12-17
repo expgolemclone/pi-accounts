@@ -803,7 +803,7 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Manage OAuth and API key accounts. Use /accounts drive for encrypted Google Drive sharing.",
+    description: "Manage OAuth and API key accounts. Use /accounts drive to share OpenAI logins via Google Drive.",
     getArgumentCompletions: (prefix: string) =>
       "drive".startsWith(prefix) ? [{ value: "drive", label: "drive — Share OpenAI logins via Google Drive" }] : null,
     handler: async (args: string, ctx: ExtensionCommandContext) => {

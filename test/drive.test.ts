@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, test, vi } from "vitest";
@@ -8,7 +7,6 @@ import accountsExtension, { AccountStore, InMemoryAccountStorageBackend } from "
 import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "../src/drive/accounts.js";
 import { type DriveFiles, driveFiles } from "../src/drive/files.js";
 import { refreshDriveAccount } from "../src/drive/refresh.js";
-import { KEY_FILE, open, pairingKey } from "../src/drive/vault.js";
 import { refreshStoredAccountCredential } from "../src/runtime-auth.js";
 import { createInteractiveAccountContext, credential, fakeProvider, runtimeHarness } from "./accounts/fixtures.js";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
@@ -20,7 +18,7 @@ vi.mock("../src/drive/files.js", async (original) => ({ ...(await original<objec
 isolateAccountEnvironment();
 const signal = new AbortController().signal;
 const root = getAgentDir();
-const media = new Map<string, Buffer>();
+const media = new Map<string, string>();
 const published = new Set<string>();
 const claims = new Set<string>();
 
@@ -34,13 +32,13 @@ beforeEach(() => {
     list: async (staged) => (staged ? [...media.keys()].filter((id) => !published.has(id)) : [...published]),
     allocate: async (count) => Array.from({ length: count }, () => `allocated-${++sequence}`),
     async read(id) {
-      const bytes = media.get(id);
-      assert.ok(bytes);
-      return Buffer.from(bytes);
+      const json = media.get(id);
+      assert.ok(json);
+      return json;
     },
-    async stage(id, bytes) {
+    async stage(id, json) {
       assert.ok(!media.has(id));
-      media.set(id, bytes);
+      media.set(id, json);
     },
     async publish(id) {
       assert.ok(media.has(id));
@@ -51,9 +49,9 @@ beforeEach(() => {
       claims.add(id);
       return true;
     },
-    async replace(id, bytes) {
+    async replace(id, json) {
       assert.ok(media.has(id));
-      media.set(id, bytes);
+      media.set(id, json);
     },
     async remove(id) {
       media.delete(id);
@@ -74,7 +72,7 @@ async function expiredLogin() {
   return { store, id };
 }
 
-test("/accounts drive requires consent, encrypts only the selected OAuth pool, and pairs without replacing local choices", async () => {
+test("/accounts drive requires consent, shares only OpenAI OAuth fields as JSON and preserves local choices", async () => {
   const store = new AccountStore();
   const api = { type: "api_key" as const, key: "private-api-key" };
   const selection = { provider: "openai", account: "personal", revision: "source" };
@@ -115,21 +113,16 @@ test("/accounts drive requires consent, encrypts only the selected OAuth pool, a
     );
     return ui;
   };
-  const path = join(getAgentDir(), KEY_FILE);
   await run(false);
   assert.equal(media.size, 0);
-  assert.ok(!existsSync(path));
   const result = await run(true);
   assert.match(result.notifications.at(-1)?.message ?? "", /Shared 2 login/);
-  assertPrivateFile(path);
   assert.equal(published.size, 2);
-  for (const [id, bytes] of media) {
-    assert.doesNotMatch(
-      bytes.toString("latin1"),
-      /private-api-key|access-|refresh-|client-secret|personal|legacy|codex-account-id/,
-    );
-    const contents = JSON.stringify(open(pairingKey(), id, bytes));
-    assert.doesNotMatch(contents, /private-api-key|must-not-share|piAccountsGeneration|sharedSelection|unrelated/);
+  for (const [id, json] of media) {
+    const login = JSON.parse(json);
+    assert.equal(login.id, id);
+    assert.equal(login.credential.refresh, login.provider === "openai" ? "refresh-openai" : "refresh-codex");
+    assert.doesNotMatch(json, /private-api-key|must-not-share|piAccountsGeneration|sharedSelection|unrelated/);
   }
   assert.deepEqual(store.read().sharedSelection, selection);
   assert.deepEqual({ ...store.read().providers.openai.accounts.api }, api);
@@ -145,8 +138,6 @@ test("/accounts drive requires consent, encrypts only the selected OAuth pool, a
     sharedSelection: { account: null, revision: "other-pc" },
     providers: { openai: { accounts: { personal: api } } },
   });
-  await assert.rejects(sharedLogins(signal), /Copy pi-accounts-drive.key/);
-  copyFileSync(path, join(getAgentDir(), KEY_FILE));
   const remote = await sharedLogins(signal);
   assert.equal(remote.find((login) => login.provider === "openai")?.credential.clientId, "client-secret");
   assert.deepEqual(await linkLogins(target, remote, signal), { added: 1, conflicts: 1 });
@@ -160,17 +151,26 @@ test("/accounts drive requires consent, encrypts only the selected OAuth pool, a
   assert.equal(linked.piAccountsDrive, remote.find((login) => login.provider === "openai-codex")?.id);
 });
 
-test("wrong keys, swapped files, damaged ciphertext and mismatched logins fail before OAuth", async () => {
+test("swapped, malformed or mismatched Drive logins fail before OAuth without exposing tokens", async () => {
   const { id } = await expiredLogin();
-  const bytes = await driveFiles.read(id);
-  assert.throws(() => open(randomBytes(32), id, bytes), /Cannot authenticate/);
-  assert.throws(() => open(pairingKey(), "another-id", bytes), /Cannot authenticate/);
+  const record = JSON.parse(await driveFiles.read(id));
   const refresh = vi.fn(async () => credential("unexpected"));
   await assert.rejects(refreshDriveAccount(id, "openai", "other", Date.now(), refresh), /mismatch/);
-  bytes[15] ^= 1;
-  media.set(id, bytes);
-  await assert.rejects(refreshDriveAccount(id, "openai", "work", Date.now(), refresh), /Cannot authenticate/);
+  for (const json of [
+    JSON.stringify({ ...record, id: "another-id" }),
+    JSON.stringify({ ...record, credential: credential("old", { refresh: "" }) }),
+    JSON.stringify({ ...record, claim: "../refresh-old" }),
+    '{"credential": access-old, "refresh":"refresh-old"}',
+  ]) {
+    media.set(id, json);
+    await assert.rejects(refreshDriveAccount(id, "openai", "work", Date.now(), refresh), (error) => {
+      assert.match(String(error), /Invalid Google Drive login JSON/);
+      assert.doesNotMatch(String(error), /refresh-old|access-old/);
+      return true;
+    });
+  }
   assert.equal(refresh.mock.calls.length, 0);
+  assert.equal(claims.size, 0);
 });
 
 test("a stale upload cannot replace a concurrently updated login and a failed publish resumes without a duplicate", async () => {
@@ -181,6 +181,22 @@ test("a stale upload cannot replace a concurrently updated login and a failed pu
   await assert.rejects(shareLogins(store, old, signal), /changed during upload/);
   assert.equal(media.size, 0);
   assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-new");
+  const stage = driveFiles.stage;
+  vi.spyOn(driveFiles, "stage").mockImplementationOnce(async (id, json) => {
+    await stage(id, json);
+    throw new Error("lost upload response");
+  });
+  await assert.rejects(shareLogins(store, await localLogins(store, signal), signal), /lost upload response/);
+  assert.equal(media.size, 0);
+  const read = driveFiles.read;
+  const reads = vi.spyOn(driveFiles, "read");
+  reads.mockImplementationOnce(async (id) => (await read(id)).replace("refresh-new", "refresh-wrong"));
+  await assert.rejects(shareLogins(store, await localLogins(store, signal), signal), /verification failed/);
+  assert.equal(media.size, 0);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-new");
+  reads.mockImplementationOnce(async (id) =>
+    JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(await read(id))).reverse())),
+  );
   vi.spyOn(driveFiles, "publish").mockRejectedValueOnce(new Error("offline"));
   await assert.rejects(shareLogins(store, await localLogins(store, signal), signal), /offline/);
   assert.equal(published.size, 0);
@@ -217,7 +233,7 @@ test("two independent stores race to refresh the same login; only one redeems th
   assert.equal(reads.mock.calls.length, 0);
 });
 
-test("an interrupted Drive write recovers the encrypted rotation locally without redeeming the old token again", async () => {
+test("an interrupted Drive write recovers the private JSON rotation without redeeming the old token again", async () => {
   const { id } = await expiredLogin();
   const refresh = vi.fn(async () => credential("after"));
   vi.spyOn(driveFiles, "replace").mockRejectedValueOnce(new Error("network: private-token"));
@@ -227,7 +243,7 @@ test("an interrupted Drive write recovers the encrypted rotation locally without
   assert.ok(staged);
   const path = join(getAgentDir(), staged);
   assertPrivateFile(path);
-  assert.doesNotMatch(Buffer.from(readFileSync(path, "utf8"), "base64url").toString("latin1"), /refresh-after/);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).credential.refresh, "refresh-after");
   assert.equal((await run()).access, "access-after");
   assert.equal(refresh.mock.calls.length, 1);
   assert.equal(claims.size, 0);
@@ -239,8 +255,8 @@ test("a lost response after committing a rotation does not cause a stale upload 
   const { id } = await expiredLogin();
   const refresh = vi.fn(async () => credential("saved"));
   const replace = driveFiles.replace;
-  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (remote, bytes) => {
-    await replace(remote, bytes);
+  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (remote, json) => {
+    await replace(remote, json);
     throw new Error("missing acknowledgement");
   });
   const run = () => refreshDriveAccount(id, "openai", "work", Date.now(), refresh);

@@ -1,9 +1,8 @@
-import { type ExtensionCommandContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AccountStore } from "../account-store.js";
 import { getPoolCredential, poolCandidateKey } from "../shared-selection.js";
 import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "./accounts.js";
 import { DriveError } from "./files.js";
-import { KEY_FILE } from "./vault.js";
 
 const SHARE = "Share OpenAI logins from this PC";
 const LINK = "Add logins from Google Drive";
@@ -27,7 +26,7 @@ export async function showDriveMenu(ctx: ExtensionCommandContext, store: Account
       const count = selected.filter(({ credential }) => credential.piAccountsDrive === undefined).length;
       const confirmed = await ctx.ui.confirm(
         "Share OpenAI logins?",
-        `Upload ${count} new OpenAI / Codex OAuth login(s) encrypted to the current gws account and finish any pending shares. Refresh will require Drive. Copy ${KEY_FILE} from ${getAgentDir()} to the other PC separately, never via Drive.`,
+        `Save ${count} new OpenAI / Codex login(s) and finish pending shares. Tokens are stored as plain JSON in the current gws account's private Drive app data. Refresh requires Drive.`,
         { signal },
       );
       if (!confirmed || signal.aborted) return;
