@@ -8,12 +8,13 @@ export type SharedLogin = OpenAIPoolCandidate & {
   credential: StoredCredential;
   claim: string;
   previous?: string;
+  // A failed redemption keeps claim locked. Only a different grant can take this second lock.
+  replacementClaim?: string;
 };
 
 // Keep provider extensions, local selection and generation metadata off Drive.
-export function transferable(value: unknown): StoredCredential {
+function oauthFields(value: unknown): StoredCredential {
   const { access, refresh, expires, clientId, scopes, accountId } = normalizeStoredCredential(value, "Google Drive");
-  if (!refresh) throw new DriveError("This login has no refresh token. Sign in again before sharing.");
   return {
     type: "oauth",
     access,
@@ -23,6 +24,16 @@ export function transferable(value: unknown): StoredCredential {
     ...(Array.isArray(scopes) && scopes.every((scope) => typeof scope === "string") ? { scopes } : {}),
     ...(typeof accountId === "string" ? { accountId } : {}),
   };
+}
+
+export function transferable(value: unknown): StoredCredential {
+  const grant = oauthFields(value);
+  if (!grant.refresh) throw new DriveError("This login has no refresh token. Sign in again before sharing.");
+  return grant;
+}
+
+export function matchesCache(local: StoredCredential, remote: StoredCredential) {
+  return isDeepStrictEqual(oauthFields(local), { ...remote, refresh: "" });
 }
 
 export function stringifyLogin(login: SharedLogin): string {
@@ -49,6 +60,7 @@ export function parseLogin(id: string, json: string): SharedLogin {
       credential: transferable(data.credential),
       claim: fileId(data.claim),
       ...(data.previous === undefined ? {} : { previous: fileId(data.previous) }),
+      ...(data.replacementClaim === undefined ? {} : { replacementClaim: fileId(data.replacementClaim) }),
     };
   } catch {
     // JSON.parse errors can contain a fragment of the login.
@@ -65,14 +77,14 @@ export async function readLogin(id: string, expected?: SharedLogin): Promise<Sha
 
 // Drive returns 409 to the losing creator of a pre-generated ID. Re-read after acquiring it:
 // a paused reader can resume after the previous writer has cleaned up an obsolete claim.
-export async function claimCurrent(observed: SharedLogin): Promise<boolean> {
-  if (!(await driveFiles.claim(observed.claim))) return false;
+export async function claimCurrent(observed: SharedLogin, claim = observed.claim): Promise<boolean> {
+  if (!(await driveFiles.claim(claim))) return false;
   let held = false;
   try {
     held = isDeepStrictEqual(observed, await readLogin(observed.id));
     return held;
   } finally {
-    if (!held) await driveFiles.remove(observed.claim).catch(() => undefined);
+    if (!held) await driveFiles.remove(claim).catch(() => undefined);
   }
 }
 

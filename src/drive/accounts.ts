@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type AccountStore,
   type AccountsData,
@@ -14,7 +15,16 @@ import {
   poolCandidateKey,
 } from "../shared-selection.js";
 import { DriveError, fileId, driveFiles as files } from "./files.js";
-import { cachedCredential, claimCurrent, readLogin, type SharedLogin, stringifyLogin, transferable } from "./login.js";
+import {
+  cachedCredential,
+  claimCurrent,
+  matchesCache,
+  readLogin,
+  type SharedLogin,
+  stringifyLogin,
+  transferable,
+} from "./login.js";
+import { discardPending, finishPending, hasPending, readPending, savePending } from "./pending.js";
 
 export type LocalLogin = OpenAIPoolCandidate & { credential: StoredCredential };
 
@@ -43,14 +53,132 @@ export async function sharedLogins(signal: AbortSignal): Promise<SharedLogin[]> 
   });
 }
 
+export type TransferCounts = { added: number; updated: number; unchanged: number; conflicts: number };
+
+function tally(results: (keyof TransferCounts)[]): TransferCounts {
+  const counts = { added: 0, updated: 0, unchanged: 0, conflicts: 0 };
+  for (const result of results) counts[result]++;
+  return counts;
+}
+
+function byName(logins: SharedLogin[]) {
+  const names = new Map<string, SharedLogin | null>();
+  for (const login of logins) {
+    const key = poolCandidateKey(login);
+    names.set(key, names.has(key) ? null : login);
+  }
+  return names;
+}
+
+function linkedCredential(id: string, credential: StoredCredential) {
+  return { ...cachedCredential(id, credential), piAccountsGeneration: randomUUID() };
+}
+
+// Disable local rotation before publishing a new file or replacing an existing one.
+// A replacement must survive a crash between the local commit and Drive acknowledgement.
+async function linkLocal(
+  store: AccountStore,
+  login: LocalLogin,
+  id: string,
+  signal: AbortSignal,
+  replacement?: SharedLogin,
+) {
+  const { provider, account, credential } = login;
+  const linked = linkedCredential(id, credential);
+  let saved = false;
+  try {
+    await store.updateProviderAsync(
+      provider,
+      async (state) => {
+        if (!isDeepStrictEqual(getOwnCredential(state.accounts, account), credential))
+          throw new DriveError("Local login changed during upload. Retry sharing.");
+        if (replacement) {
+          savePending(replacement);
+          saved = true;
+        }
+        return { ...state, accounts: defineOwn(state.accounts, account, linked) };
+      },
+      signal,
+      { commitAfterLock: true },
+    );
+  } catch (error) {
+    // A lock error may arrive after the atomic rename. Keep the claim for a committed handoff.
+    if (
+      replacement?.previous &&
+      credentialGeneration(getPoolCredential(store.readSnapshot(), login)) !== linked.piAccountsGeneration
+    ) {
+      if (saved) discardPending(id);
+      await files.remove(replacement.replacementClaim ?? replacement.previous).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
+async function finishUpload(store: AccountStore, login: SharedLogin, selected?: LocalLogin) {
+  const { provider, account, id } = login;
+  let latest = login;
+  // Serialize with runtime refresh, which can also finish the same pending handoff.
+  await store.updateProviderAsync(provider, async (state) => {
+    const local = getOwnCredential(state.accounts, account);
+    if (!local || (local.refresh ? !isDeepStrictEqual(local, selected?.credential) : local.piAccountsDrive !== id))
+      throw new DriveError("Local login changed during upload. Retry sharing.");
+    const current = await readLogin(id);
+    if (poolCandidateKey(current) !== poolCandidateKey(login) || current.credential.accountId !== local.accountId)
+      throw new DriveError("Google Drive login mismatch.");
+    latest = await finishPending(current);
+    // A later sign-in may already be waiting to replace this grant. Never discard it.
+    if (local.refresh || matchesCache(local, latest.credential)) return state;
+    return { ...state, accounts: defineOwn(state.accounts, account, linkedCredential(id, latest.credential)) };
+  });
+  return latest;
+}
+
+async function updateSharedLogin(
+  store: AccountStore,
+  login: LocalLogin,
+  remote: SharedLogin,
+  signal: AbortSignal,
+): Promise<keyof TransferCounts> {
+  const { credential } = login;
+  const { id } = remote;
+  const reference = credential.piAccountsDrive;
+  if (
+    (reference !== undefined && reference !== id) ||
+    credential.accountId !== remote.credential.accountId ||
+    credentialGeneration(credential) === restoredGeneration(remote)
+  )
+    return "conflicts";
+
+  if (hasPending(id)) {
+    // A crash before the local rename can leave the staged token in both private files.
+    const sameGrant = credential.refresh && readPending(id)?.credential.refresh === credential.refresh;
+    if (sameGrant) await linkLocal(store, login, id, signal);
+    remote = await finishUpload(store, remote, login);
+    if (sameGrant || !credential.refresh) return "updated";
+  }
+  // Linked PCs hold only an access cache. It is never a source for a Drive write.
+  if (reference === id && !credential.refresh) return remote.replacementClaim ? "conflicts" : "unchanged";
+  const grant = transferable(credential);
+  if (remote.replacementClaim && grant.refresh === remote.credential.refresh) return "conflicts";
+  if (isDeepStrictEqual(grant, remote.credential)) {
+    await linkLocal(store, login, id, signal);
+    return "unchanged";
+  }
+  const [claim] = await files.allocate(1);
+  signal.throwIfAborted();
+  if (!(await claimCurrent(remote, remote.replacementClaim))) return "conflicts";
+  const next = { ...remote, credential: grant, previous: remote.claim, claim };
+  await linkLocal(store, login, id, signal, next);
+  await finishUpload(store, remote);
+  return "updated";
+}
+
 export async function shareLogins(
   store: AccountStore,
   selected: LocalLogin[],
   signal: AbortSignal,
-): Promise<{ shared: number; conflicts: number }> {
-  const existing = await sharedLogins(signal);
-  const published = new Set(existing.map(({ id }) => id));
-  const names = new Set(existing.map(poolCandidateKey));
+): Promise<TransferCounts> {
+  const names = byName(await sharedLogins(signal));
   signal.throwIfAborted();
   const fresh = selected.filter(
     (login) => login.credential.piAccountsDrive === undefined && !names.has(poolCandidateKey(login)),
@@ -61,29 +189,22 @@ export async function shareLogins(
     reserved.push(...(await files.allocate(Math.min(remaining, 500) * 2)));
   }
   let stagedIds: Promise<Set<string>> | undefined;
-  let shared = 0;
-  let conflicts = 0;
-  await inBatches(selected, async (login) => {
+  const results = await inBatches(selected, async (login): Promise<keyof TransferCounts> => {
     signal.throwIfAborted();
     const { credential, provider, account } = login;
-    if (credential.piAccountsDrive !== undefined) {
-      const id = fileId(credential.piAccountsDrive);
-      if (published.has(id)) return;
+    const remote = names.get(poolCandidateKey(login));
+    if (remote === null) return "conflicts";
+    if (remote) return updateSharedLogin(store, login, remote, signal);
+    const reference = credential.piAccountsDrive;
+    if (reference !== undefined) {
+      const id = fileId(reference);
       // Only resume this PC's interrupted publications, never resurrect a removed share.
       stagedIds ??= files.list(true).then((ids) => new Set(ids));
-      if (!(await stagedIds).has(id)) {
-        conflicts++;
-        return;
-      }
+      if (!(await stagedIds).has(id)) return "conflicts";
       const staged = await readLogin(id);
       if (poolCandidateKey(staged) !== poolCandidateKey(login)) throw new DriveError("Staged login mismatch.");
       await files.publish(id);
-      shared++;
-      return;
-    }
-    if (names.has(poolCandidateKey(login))) {
-      conflicts++;
-      return;
+      return "added";
     }
     const [id, claim] = reserved.splice(0, 2);
     const record = { id, provider, account, credential: transferable(credential), claim };
@@ -91,51 +212,55 @@ export async function shareLogins(
     try {
       await files.stage(id, stringifyLogin(record));
       await readLogin(id, record);
-      // Keep the staged file undiscoverable until a verified local commit disables local rotation.
-      await store.updateProviderAsync(
-        provider,
-        async (state) => {
-          const current = getOwnCredential(state.accounts, account);
-          if (JSON.stringify(current) !== JSON.stringify(credential)) {
-            throw new DriveError("Local login changed during upload. Retry sharing.");
-          }
-          const linked = { ...cachedCredential(id, credential), piAccountsGeneration: randomUUID() };
-          return { ...state, accounts: defineOwn(state.accounts, account, linked) };
-        },
-        signal,
-        { commitAfterLock: true },
-      );
+      await linkLocal(store, login, id, signal);
     } catch (error) {
-      // A filesystem lock error can arrive just after the atomic rename.
       if (getPoolCredential(store.readSnapshot(), login)?.piAccountsDrive !== id) {
         await files.remove(id).catch(() => undefined);
       }
       throw error;
     }
     await files.publish(id);
-    shared++;
+    return "added";
   });
-  return { shared, conflicts };
+  return tally(results);
 }
 
-export async function linkLogins(store: AccountStore, logins: SharedLogin[], signal: AbortSignal) {
-  let added = 0;
-  let conflicts = 0;
+export async function linkLogins(
+  store: AccountStore,
+  logins: SharedLogin[],
+  signal: AbortSignal,
+): Promise<TransferCounts> {
+  const names = byName(logins);
+  let results: (keyof TransferCounts)[] = [];
   await store.updateAsync(async (data) => {
-    for (const { id, provider, account, credential } of logins) {
-      const state = data.providers[provider] ?? { accounts: {} };
-      const existing = getOwnCredential(state.accounts, account);
-      if (existing) {
-        if (existing.piAccountsDrive !== id) conflicts++;
-        continue;
+    results = await inBatches(logins, async (login): Promise<keyof TransferCounts> => {
+      signal.throwIfAborted();
+      const { id, provider, account, credential } = login;
+      const existing = getPoolCredential(data, login);
+      if (
+        names.get(poolCandidateKey(login)) === null ||
+        login.replacementClaim ||
+        hasPending(id) ||
+        (existing &&
+          (existing.piAccountsDrive !== id || existing.refresh || existing.accountId !== credential.accountId))
+      ) {
+        return "conflicts";
       }
-      const linked = { ...cachedCredential(id, credential), piAccountsGeneration: randomUUID() };
-      data.providers[provider] = { ...state, accounts: defineOwn(state.accounts, account, linked) };
-      added++;
-    }
+      if (existing) {
+        if (matchesCache(existing, credential)) return "unchanged";
+        // The listing may predate a token rotation that completed while waiting for this lock.
+        if (!isDeepStrictEqual(await readLogin(id), login)) return "conflicts";
+      }
+      const state = data.providers[provider] ?? { accounts: {} };
+      data.providers[provider] = {
+        ...state,
+        accounts: defineOwn(state.accounts, account, linkedCredential(id, credential)),
+      };
+      return existing ? "updated" : "added";
+    });
     return data;
   }, signal);
-  return { added, conflicts };
+  return tally(results);
 }
 
 // A committed restore must keep its refresh claim until Drive confirms deletion. The
@@ -160,7 +285,7 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
         await readLogin(login.id, login);
         return;
       }
-      if (!(await claimCurrent(login)))
+      if (login.replacementClaim || !(await claimCurrent(login)))
         throw new DriveError("Another PC claimed or updated a login. No logins deleted. Finish the update and retry.");
       acquired.push(login);
     });

@@ -143,7 +143,7 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
   assert.equal(remote.find((login) => login.provider === "openai")?.credential.clientId, "client-secret");
   const other = driveCommand(target);
   const downloaded = await other("drive download");
-  assert.match(downloaded?.message ?? "", /Downloaded 1.*conflicts: 1/);
+  assert.match(downloaded?.message ?? "", /Downloaded 1.*Conflicts 1/);
   await other("drive", DOWNLOAD);
   const data = target.read();
   assert.deepEqual(data.sharedSelection, { account: null, revision: "other-pc" });
@@ -166,6 +166,240 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
   assert.deepEqual({ ...target.read().providers.openai.accounts.personal }, local);
   assert.equal(target.read().providers["openai-codex"].accounts.legacy.refresh, "refresh-codex");
   assert.deepEqual(target.read().sharedSelection, data.sharedSelection);
+});
+
+test("re-login and upload replace the same Drive file; a linked PC downloads the new grant without rotating it", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const peer = new AccountStore(new InMemoryAccountStorageBackend());
+  const before = credential("original", { clientId: "client-secret", expires: Date.now() + 900_000 });
+  await store.updateProvider("openai", () => ({ accounts: { work: before } }));
+  const upload = driveCommand(store);
+  const download = driveCommand(peer);
+  await upload("drive upload");
+  const [original] = await sharedLogins(signal);
+  await download("drive download");
+  const initialPeer = peer.read().providers.openai.accounts.work;
+
+  const mock = createMockPi();
+  const provider = fakeProvider("openai");
+  provider.oauth.login = async () => credential("replacement", { scopes: ["new"], other: "must-not-share" });
+  accountsExtension(mock.pi, { store, providers: [provider] });
+  const { registry } = runtimeHarness(mock);
+  const ui = createInteractiveAccountContext(
+    { modelRegistry: registry },
+    { selections: ["Login new account", "OpenAI"], inputs: ["work"], confirms: [true] },
+  );
+  await mock.commands.get("accounts")?.handler("", ui.ctx);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-replacement");
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, before.refresh);
+  const selection = store.read().sharedSelection;
+  const writes = vi.spyOn(driveFiles, "replace");
+  const result = await upload("drive upload");
+  assert.match(result?.message ?? "", /Uploaded 0.*Updated 1.*Unchanged 0.*Conflicts 0/);
+  const [updated] = await sharedLogins(signal);
+  assert.deepEqual([...published], [original.id]);
+  assert.equal(updated.id, original.id);
+  assert.equal(updated.previous, original.claim);
+  assert.notEqual(updated.claim, original.claim);
+  assert.equal(updated.credential.refresh, "refresh-replacement");
+  assert.equal(updated.credential.access, "access-replacement");
+  assert.deepEqual(updated.credential.scopes, ["new"]);
+  assert.doesNotMatch(await driveFiles.read(original.id), /must-not-share|piAccounts|client-secret/);
+  assert.deepEqual(store.read().sharedSelection, selection);
+  const local = store.read().providers.openai.accounts.work;
+  assert.equal(local.piAccountsDrive, original.id);
+  assert.equal(local.refresh, "");
+  assert.equal(claims.size, 0);
+
+  // A stale linked cache cannot publish even if its expiry on this PC seems later.
+  await peer.updateProvider("openai", (state) => {
+    state.accounts.work.expires = updated.credential.expires + 100_000;
+    return state;
+  });
+  assert.match((await download("drive upload"))?.message ?? "", /Updated 0.*Unchanged 1/);
+  assert.equal(writes.mock.calls.length, 1);
+  const adopted = await download("drive", DOWNLOAD);
+  assert.match(adopted?.message ?? "", /Downloaded 0.*Updated 1.*Unchanged 0.*Conflicts 0/);
+  const linked = peer.read().providers.openai.accounts.work;
+  assert.equal(linked.access, updated.credential.access);
+  assert.equal(linked.refresh, "");
+  assert.equal(linked.clientId, undefined);
+  assert.deepEqual(linked.scopes, ["new"]);
+  assert.equal(linked.piAccountsDrive, original.id);
+  assert.notEqual(linked.piAccountsGeneration, initialPeer.piAccountsGeneration);
+  assert.match((await download("drive download"))?.message ?? "", /Updated 0.*Unchanged 1/);
+  assert.deepEqual(peer.read().providers.openai.accounts.work, linked);
+  assert.match((await upload("drive", UPLOAD))?.message ?? "", /Updated 0.*Unchanged 1/);
+  assert.equal(writes.mock.calls.length, 1);
+
+  await refreshDriveAccount(original.id, "openai", "work", updated.credential.expires, async (current) => {
+    assert.equal(current.refresh, "refresh-replacement");
+    return credential("rotated");
+  });
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-rotated");
+});
+
+test("Drive replacement refuses ambiguous names, wrong account IDs, busy claims and stale local snapshots", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const old = credential("old", { accountId: "account-1", expires: 100 });
+  await store.updateProvider("openai-codex", () => ({ accounts: { work: old } }));
+  const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
+  await upload();
+  const [original] = await sharedLogins(signal);
+  const writes = vi.spyOn(driveFiles, "replace");
+  const setLocal = (name: string, accountId = "account-1") =>
+    store.updateProvider("openai-codex", () => ({ accounts: { work: credential(name, { accountId }) } }));
+  await setLocal("other", "account-2");
+  assert.equal((await upload()).conflicts, 1);
+  await setLocal("new");
+  claims.add(original.claim);
+  assert.equal((await upload()).conflicts, 1);
+  assert.deepEqual([...claims], [original.claim]);
+  claims.clear();
+  media.set("duplicate", JSON.stringify({ ...original, id: "duplicate", claim: "duplicate-claim" }));
+  published.add("duplicate");
+  assert.equal((await upload()).conflicts, 1);
+  const peer = new AccountStore(new InMemoryAccountStorageBackend());
+  assert.equal((await linkLogins(peer, await sharedLogins(signal), signal)).conflicts, 2);
+  assert.equal(peer.read().providers["openai-codex"], undefined);
+  await driveFiles.remove("duplicate");
+  const stale = await localLogins(store, signal);
+  await setLocal("latest");
+  await assert.rejects(shareLogins(store, stale, signal), /changed during upload/);
+  assert.equal(store.read().providers["openai-codex"].accounts.work.refresh, "refresh-latest");
+  assert.equal(writes.mock.calls.length, 0);
+  assert.equal(claims.size, 0);
+  assert.deepEqual(await sharedLogins(signal), [original]);
+});
+
+test("an interrupted same-ID upload resumes on this PC and never publishes two rotating copies", async () => {
+  const { store, id } = await expiredLogin();
+  const [original] = await sharedLogins(signal);
+  const run = driveCommand(store);
+  const replace = driveFiles.replace;
+  const writes = vi.spyOn(driveFiles, "replace");
+  for (const lostAck of [false, true]) {
+    const name = lostAck ? "committed" : "offline";
+    await store.updateProvider("openai", () => ({ accounts: { work: credential(name) } }));
+    writes.mockImplementationOnce(async (remote, json) => {
+      if (lostAck) await replace(remote, json);
+      throw new Error("network: refresh-private");
+    });
+    const failure = await run("drive upload");
+    assert.equal(failure?.level, "error");
+    assert.match(failure?.message ?? "", /Retry here/);
+    assert.equal(store.read().providers.openai.accounts.work.refresh, "");
+    assert.equal(store.read().providers.openai.accounts.work.piAccountsDrive, id);
+    const pending = join(getAgentDir(), `pi-accounts-drive-${id}.pending`);
+    assertPrivateFile(pending);
+    assert.equal(JSON.parse(readFileSync(pending, "utf8")).credential.refresh, `refresh-${name}`);
+    assert.equal(claims.size, 1);
+    if (!lostAck) {
+      assert.deepEqual(await sharedLogins(signal), [original]);
+      await run("drive download");
+      assert.equal(store.read().providers.openai.accounts.work.access, "access-offline");
+    }
+    const retried = await run("drive upload");
+    assert.equal(retried?.level, "info");
+    assert.equal((await sharedLogins(signal))[0].credential.refresh, `refresh-${name}`);
+    assert.equal(media.size, 1);
+    assert.equal(claims.size, 0);
+    assert.ok(!existsSync(pending));
+  }
+  assert.equal(writes.mock.calls.length, 3);
+});
+
+test("a local commit failure releases only the replacement claim, and an identical grant links without a write", async () => {
+  const { store, id } = await expiredLogin();
+  const [original] = await sharedLogins(signal);
+  const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
+  const next = credential("next", { expires: original.credential.expires });
+  await store.updateProvider("openai", () => ({ accounts: { work: next } }));
+  const update = store.updateAsync.bind(store);
+  vi.spyOn(store, "updateAsync").mockImplementationOnce((mutate, signal, options) =>
+    update(
+      async (data) => {
+        await mutate(data);
+        throw new Error("local write failed");
+      },
+      signal,
+      options,
+    ),
+  );
+  const writes = vi.spyOn(driveFiles, "replace");
+  await assert.rejects(upload(), /local write failed/);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, next.refresh);
+  assert.equal(claims.size, 0);
+  assert.ok(!existsSync(join(getAgentDir(), `pi-accounts-drive-${id}.pending`)));
+  assert.deepEqual(await sharedLogins(signal), [original]);
+  assert.equal((await upload()).updated, 1);
+  await store.updateProvider("openai", () => ({ accounts: { work: { ...next, custom: true } } }));
+  assert.equal((await upload()).unchanged, 1);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "");
+  assert.equal(store.read().providers.openai.accounts.work.piAccountsDrive, id);
+  assert.equal(writes.mock.calls.length, 1);
+});
+
+test("a concurrent rotation wins over both a paused upload and a stale download", async () => {
+  const { store, id } = await expiredLogin();
+  const [stale] = await sharedLogins(signal);
+  const peer = new AccountStore(new InMemoryAccountStorageBackend());
+  await linkLogins(peer, [stale], signal);
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("local") } }));
+  const claim = driveFiles.claim;
+  vi.spyOn(driveFiles, "claim").mockImplementationOnce(async (lock) => {
+    await refreshDriveAccount(id, "openai", "work", Date.now(), async () => credential("remote"));
+    return claim(lock);
+  });
+  assert.equal((await shareLogins(store, await localLogins(store, signal), signal)).conflicts, 1);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-local");
+  assert.equal(claims.size, 0);
+  const [fresh] = await sharedLogins(signal);
+  assert.equal(fresh.credential.refresh, "refresh-remote");
+  await linkLogins(peer, [fresh], signal);
+  const current = peer.read();
+  await linkLogins(peer, [stale], signal);
+  assert.deepEqual(peer.read(), current);
+});
+
+test("a lost upload response cannot roll back another PC's later rotation", async () => {
+  const { store, id } = await expiredLogin();
+  const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
+  const fresh = credential("new", { piAccountsDrive: id, expires: 1 });
+  await store.updateProvider("openai", () => ({ accounts: { work: fresh } }));
+  const replace = driveFiles.replace;
+  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (file, json) => {
+    await replace(file, json);
+    throw new Error("lost response");
+  });
+  await assert.rejects(upload(), /Retry here/);
+  const source = getAgentDir();
+  vi.stubEnv("PI_CODING_AGENT_DIR", mkdtempSync(join(root, "other-")));
+  await refreshDriveAccount(id, "openai", "work", Date.now(), async (current) => {
+    assert.equal(current.refresh, "refresh-new");
+    return credential("latest");
+  });
+  vi.stubEnv("PI_CODING_AGENT_DIR", source);
+  await upload();
+  assert.equal(writes.mock.calls.length, 2);
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-latest");
+  assert.equal(store.read().providers.openai.accounts.work.access, "access-latest");
+  assert.equal(claims.size, 0);
+  assert.ok(!existsSync(join(source, `pi-accounts-drive-${id}.pending`)));
+});
+
+test("a later re-login can still be shared after an interrupted upload on the same PC", async () => {
+  const { store, id } = await expiredLogin();
+  const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("first") } }));
+  vi.spyOn(driveFiles, "replace").mockRejectedValueOnce(new Error("offline"));
+  await assert.rejects(upload(), /Retry here/);
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("second") } }));
+  assert.equal((await upload()).updated, 1);
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-second");
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "");
+  assert.deepEqual([...published], [id]);
+  assert.equal(claims.size, 0);
 });
 
 test("swapped, malformed or mismatched Drive logins fail before OAuth without exposing tokens", async () => {
@@ -312,7 +546,12 @@ test("stopping a share restores only the current grant locally and never deletes
   const local = store.read().providers.openai.accounts.work;
   assert.equal(local.refresh, "refresh-new");
   assert.equal(local.piAccountsDrive, undefined);
-  assert.deepEqual(await shareLogins(other, await localLogins(other, signal), signal), { shared: 0, conflicts: 1 });
+  assert.deepEqual(await shareLogins(other, await localLogins(other, signal), signal), {
+    added: 0,
+    updated: 0,
+    unchanged: 0,
+    conflicts: 1,
+  });
   assert.equal(media.size, 0);
   assert.equal(claims.size, 0);
 });
@@ -357,6 +596,10 @@ test("delete all refuses a busy grant, restores all linked grants atomically and
   assert.equal(local.providers["openai-codex"].accounts.work.piAccountsDrive, undefined);
   assert.deepEqual(local.sharedSelection, selection);
   assert.equal(claims.size, 1);
+  const [remaining] = await sharedLogins(signal);
+  const restored = (await localLogins(store, signal)).filter((login) => login.provider === remaining.provider);
+  assert.equal((await shareLogins(store, restored, signal)).conflicts, 1);
+  assert.deepEqual(store.readSnapshot(), local);
   calls.mockRestore();
   await store.updateProvider("openai", (state) => {
     state.accounts.work = { ...state.accounts.work, ...credential("refreshed-locally") };
@@ -382,4 +625,15 @@ test("provider errors do not expose tokens or allow a second client to retry an 
   });
   const login = (await sharedLogins(signal))[0];
   assert.equal(await driveFiles.claim(login.claim), false);
+  const peer = new AccountStore(new InMemoryAccountStorageBackend());
+  await peer.updateProvider("openai", () => ({ accounts: { work: credential("old", { access: "different" }) } }));
+  const upload = async () => shareLogins(peer, await localLogins(peer, signal), signal);
+  assert.equal((await upload()).conflicts, 1);
+  await peer.updateProvider("openai", () => ({ accounts: { work: credential("signed-in") } }));
+  assert.equal((await upload()).updated, 1);
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-signed-in");
+  assert.deepEqual([...published], [id]);
+  assert.equal(claims.size, 0);
+  const current = await refreshDriveAccount(id, "openai", "work", Date.now(), renew);
+  assert.equal(current.access, "access-signed-in");
 });

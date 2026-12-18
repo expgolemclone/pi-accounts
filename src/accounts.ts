@@ -877,7 +877,7 @@ async function loginAccount(
       "Replace account",
       existing.piAccountsDrive === undefined
         ? `${adapter.displayName} account "${parsed.name}" already exists. Replace it?`
-        : `Replace "${parsed.name}" on this PC only? The Google Drive login will remain unchanged.`,
+        : `Replace "${parsed.name}" on this PC? Run /accounts drive upload to update the shared login.`,
     );
     if (!confirmed || !isCurrent()) return;
   }

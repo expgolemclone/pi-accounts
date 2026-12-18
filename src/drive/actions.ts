@@ -1,5 +1,5 @@
-export const DOWNLOAD = "Download all — add missing logins to this PC";
-export const UPLOAD = "Upload all — share new logins as plain JSON";
+export const DOWNLOAD = "Download all — add and update linked logins on this PC";
+export const UPLOAD = "Upload all — add and update shared logins as plain JSON";
 export const DELETE_ALL = "Delete all from Drive — keep linked logins on this PC";
 
 export const driveActions = [

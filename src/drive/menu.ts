@@ -1,7 +1,7 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AccountStore } from "../account-store.js";
 import { poolCandidateKey } from "../shared-selection.js";
-import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "./accounts.js";
+import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing, type TransferCounts } from "./accounts.js";
 import { DELETE_ALL, DOWNLOAD, driveActions, UPLOAD } from "./actions.js";
 import { DriveError } from "./files.js";
 
@@ -17,6 +17,8 @@ export async function runDriveCommand(
   const notify = (message: string, level: "info" | "error" = "info") => {
     if (!signal.aborted) ctx.ui.notify(message, level);
   };
+  const report = (action: string, { added, updated, unchanged, conflicts }: TransferCounts) =>
+    notify(`${action} ${added}. Updated ${updated}. Unchanged ${unchanged}. Conflicts ${conflicts}.`);
   if (signal.aborted) return;
   if (!ctx.hasUI) return notify("/accounts drive requires interactive UI.", "error");
   try {
@@ -34,10 +36,7 @@ export async function runDriveCommand(
       ctx.ui.setStatus(STATUS, "Drive: uploading logins…");
       const selected = await localLogins(store, signal);
       if (!selected.length) return notify("No OpenAI OAuth logins on this PC.");
-      const { shared, conflicts } = await shareLogins(store, selected, signal);
-      return notify(
-        `Uploaded ${shared}. Already shared: ${selected.length - shared - conflicts}. Skipped: ${conflicts}.`,
-      );
+      return report("Uploaded", await shareLogins(store, selected, signal));
     }
     if (choice !== DOWNLOAD && choice !== DELETE_ALL && choice !== STOP) {
       return notify("Use /accounts drive upload, download or delete all.", "error");
@@ -47,10 +46,7 @@ export async function runDriveCommand(
     if (signal.aborted) return;
     if (!logins.length) return notify("No shared logins in Google Drive.");
     if (choice === DOWNLOAD) {
-      const { added, conflicts } = await linkLogins(store, logins, signal);
-      return notify(
-        `Downloaded ${added}. Already linked: ${logins.length - added - conflicts}. Name conflicts: ${conflicts}.`,
-      );
+      return report("Downloaded", await linkLogins(store, logins, signal));
     }
     let selected = logins;
     if (choice === STOP) {

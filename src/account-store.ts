@@ -66,8 +66,9 @@ export class AccountStore {
       async () =>
         this.backend.withLockAsync(
           async (current) => {
-            const next = await mutator(parseAccountsData(current));
-            return { result: normalizeAccountsData(next), next: stringifyAccountsData(next) };
+            const result = normalizeAccountsData(await mutator(parseAccountsData(current)));
+            const next = `${JSON.stringify(result, null, 2)}\n`;
+            return { result, next: next === current ? undefined : next };
           },
           signal,
           options,
@@ -281,10 +282,6 @@ function cloneJsonValue(value: unknown, seen: Set<object>, path: string): unknow
   } finally {
     seen.delete(value);
   }
-}
-
-function stringifyAccountsData(data: AccountsData): string {
-  return `${JSON.stringify(normalizeAccountsData(data), null, 2)}\n`;
 }
 
 function createDefaultBackend(): AccountStorageBackend {
