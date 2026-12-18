@@ -473,11 +473,15 @@ test("two independent stores race to refresh the same login; only one redeems th
   const results = await Promise.all([run(store), run(peer)]);
   assert.equal(claim.mock.calls.length, 2);
   assert.equal(refresh.mock.calls.length, 1);
-  for (const state of results) {
-    assert.equal(state.accounts.work.access, "access-rotated");
-    assert.equal(state.accounts.work.refresh, "");
+  for (const current of results) {
+    assert.ok(current && current !== "removed");
+    assert.equal(current.access, "access-rotated");
+    assert.equal(current.refresh, "");
   }
-  assert.notEqual(results[0].accounts.work.piAccountsGeneration, results[1].accounts.work.piAccountsGeneration);
+  assert.notEqual(
+    store.read().providers.openai.accounts.work.piAccountsGeneration,
+    peer.read().providers.openai.accounts.work.piAccountsGeneration,
+  );
   assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-rotated");
   const reads = vi.spyOn(driveFiles, "read");
   await run(peer);
@@ -495,7 +499,9 @@ test("an interrupted Drive write recovers the private JSON rotation without rede
   const path = join(getAgentDir(), staged);
   assertPrivateFile(path);
   assert.equal(JSON.parse(readFileSync(path, "utf8")).credential.refresh, "refresh-after");
-  assert.equal((await run()).access, "access-after");
+  const result = await run();
+  assert.ok(result !== "revoked");
+  assert.equal(result.access, "access-after");
   assert.equal(refresh.mock.calls.length, 1);
   assert.equal(claims.size, 0);
   assert.ok(!existsSync(path));
@@ -512,7 +518,9 @@ test("a lost response after committing a rotation does not cause a stale upload 
   });
   const run = () => refreshDriveAccount(id, "openai", "work", Date.now(), refresh);
   await assert.rejects(run(), /Retry here/);
-  assert.equal((await run()).access, "access-saved");
+  const result = await run();
+  assert.ok(result !== "revoked");
+  assert.equal(result.access, "access-saved");
   assert.equal(refresh.mock.calls.length, 1);
   assert.equal(writes.mock.calls.length, 1);
   assert.equal(claims.size, 0);
@@ -613,6 +621,25 @@ test("delete all refuses a busy grant, restores all linked grants atomically and
   assert.deepEqual(store.readSnapshot(), latest);
 });
 
+test("a rejected Drive grant removes only the local link and leaves the share manageable", async () => {
+  const { store, id } = await expiredLogin();
+  const original = media.get(id);
+  const provider = fakeProvider("openai");
+  provider.oauth.refresh = async () => {
+    throw new Error('OpenAI OAuth token request failed (401): {"error":{"code":"refresh_token_expired"}}');
+  };
+  const run = () =>
+    refreshStoredAccountCredential(store, "openai", "work", provider, createMockContext().ctx, Date.now(), signal);
+  vi.spyOn(driveFiles, "read").mockRejectedValueOnce(new Error("invalid_grant"));
+  await assert.rejects(run(), /invalid_grant/);
+  assert.equal(store.read().providers.openai.accounts.work.piAccountsDrive, id);
+  assert.equal(await run(), "removed");
+  assert.equal(store.read().providers.openai.accounts.work, undefined);
+  assert.equal(media.get(id), original);
+  assert.ok(published.has(id));
+  assert.equal(claims.size, 0);
+});
+
 test("provider errors do not expose tokens or allow a second client to retry an ambiguous rotation", async () => {
   const { id } = await expiredLogin();
   const renew = async () => {
@@ -635,5 +662,6 @@ test("provider errors do not expose tokens or allow a second client to retry an 
   assert.deepEqual([...published], [id]);
   assert.equal(claims.size, 0);
   const current = await refreshDriveAccount(id, "openai", "work", Date.now(), renew);
+  assert.ok(current !== "revoked");
   assert.equal(current.access, "access-signed-in");
 });

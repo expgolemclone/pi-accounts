@@ -10,6 +10,7 @@ import {
   parseAccountName,
   type StoredCredential,
 } from "./account-store.js";
+import type { AccountProviderId } from "./oauth.js";
 
 export const OPENAI_POOL_PROVIDERS = ["openai", "openai-codex"] as const;
 export type OpenAIPoolProviderId = (typeof OPENAI_POOL_PROVIDERS)[number];
@@ -157,6 +158,36 @@ export function syncPoolProviders(
   return { ...data, providers, sharedSelection: selection };
 }
 
+function createSelection(target?: OpenAIPoolCandidate | null): SharedSelection {
+  const revision = randomUUID();
+  return target ? { provider: target.provider, account: target.account, revision } : { account: null, revision };
+}
+
+/** The caller owns the account-store lock. Remove the login and move its selection in one write. */
+export function removeStoredAccount(
+  data: AccountsData,
+  providerId: AccountProviderId,
+  name: string,
+): { data: AccountsData; removed: boolean; nextSelection?: SharedSelection } {
+  const state = data.providers[providerId];
+  if (!state || !getOwnCredential(state.accounts, name)) return { data, removed: false };
+  const accounts = defineOwnMap(state.accounts);
+  delete accounts[name];
+  const provider = { ...state, accounts };
+  if (provider.active === name) delete provider.active;
+  const next = { ...data, providers: defineOwn(data.providers, providerId, provider) };
+  if (!isOpenAIPoolProvider(providerId)) return { data: next, removed: true };
+
+  const shared = readSharedSelection(data);
+  if (!shared) return { data: next, removed: true };
+  if (!samePoolCandidate(shared, { provider: providerId, account: name })) {
+    return { data: syncPoolProviders(next, shared), removed: true };
+  }
+  // Determine the successor in the original order, while the deleted login still has an index.
+  const nextSelection = createSelection(orderOpenAIPoolCandidates(data, shared)[0]);
+  return { data: syncPoolProviders(next, nextSelection, true), removed: true, nextSelection };
+}
+
 /** The account store is the sole authority. No session snapshot may publish over it. */
 export class OpenAISelection {
   constructor(private readonly store: AccountStore) {}
@@ -188,10 +219,7 @@ export class OpenAISelection {
         }
       }
       initial ??= chooseOpenAIAccount(latest);
-      const created: SharedSelection = initial
-        ? { provider: initial.provider, account: initial.account, revision: randomUUID() }
-        : { account: null, revision: randomUUID() };
-      return syncPoolProviders(latest, created, true);
+      return syncPoolProviders(latest, createSelection(initial), true);
     }, signal);
     const selection = readSharedSelection(data);
     if (!selection) throw new Error("Could not establish the shared OpenAI selection.");
@@ -221,61 +249,9 @@ export class OpenAISelection {
           return data;
         }
       }
-      published = target
-        ? { provider: target.provider, account: target.account, revision: randomUUID() }
-        : { account: null, revision: randomUUID() };
+      published = createSelection(target);
       return syncPoolProviders(data, published, true);
     }, signal);
     return published;
-  }
-
-  async removeAccount(
-    providerId: OpenAIPoolProviderId,
-    accountName: string,
-    signal?: AbortSignal,
-    isCurrent: () => boolean = () => true,
-  ): Promise<{ removed: boolean; removedSelection: boolean; nextSelection?: SharedSelection }> {
-    let removed = false;
-    let removedSelection = false;
-    let nextSelection: SharedSelection | undefined;
-    await this.store.updateAsync(async (data) => {
-      signal?.throwIfAborted();
-      const state = data.providers[providerId];
-      if (!isCurrent() || !state || !getOwnCredential(state.accounts, accountName)) return data;
-      removed = true;
-      const shared = readSharedSelection(data);
-      removedSelection =
-        shared !== undefined &&
-        shared.account !== null &&
-        shared.provider === providerId &&
-        shared.account === accountName;
-      const replacement = removedSelection ? orderOpenAIPoolCandidates(data, shared)[0] : undefined;
-      const accounts = defineOwnMap(state.accounts);
-      delete accounts[accountName];
-      const nextProviderState: ProviderAccountsData = {
-        ...state,
-        active: state.active === accountName ? undefined : state.active,
-        accounts,
-      };
-      delete nextProviderState.sharedSelection;
-      let providers = defineOwn(data.providers, providerId, nextProviderState);
-      if (providers.openai && Object.hasOwn(providers.openai, "sharedSelection")) {
-        const cleanedOpenAI = { ...providers.openai };
-        delete cleanedOpenAI.sharedSelection;
-        providers = defineOwn(providers, "openai", cleanedOpenAI);
-      }
-      const baseData: AccountsData = { ...data, providers };
-      if (removedSelection) {
-        nextSelection = replacement
-          ? { provider: replacement.provider, account: replacement.account, revision: randomUUID() }
-          : { account: null, revision: randomUUID() };
-        return syncPoolProviders(baseData, nextSelection, true);
-      }
-      if (shared) {
-        return syncPoolProviders(baseData, shared, false);
-      }
-      return baseData;
-    }, signal);
-    return { removed, removedSelection, nextSelection };
   }
 }

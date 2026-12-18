@@ -13,8 +13,8 @@ export async function refreshDriveAccount(
   provider: AccountProviderId,
   account: string,
   expiresBefore: number,
-  refresh: (credential: StoredCredential) => Promise<StoredCredential>,
-): Promise<StoredCredential> {
+  refresh: (credential: StoredCredential) => Promise<StoredCredential | "revoked">,
+): Promise<StoredCredential | "revoked"> {
   const id = fileId(reference);
   const checked = (record: SharedLogin) => {
     if (record.provider !== provider || record.account !== account)
@@ -39,7 +39,13 @@ export async function refreshDriveAccount(
   }
   let credential: StoredCredential;
   try {
-    credential = transferable(await refresh(current.credential));
+    const refreshed = await refresh(current.credential);
+    if (refreshed === "revoked") {
+      // No rotation occurred. Release our claim without altering the shared login.
+      await files.remove(current.claim).catch(() => undefined);
+      return refreshed;
+    }
+    credential = transferable(refreshed);
   } catch {
     // Never free a possibly consumed token. Advertise a separate claim for re-login only;
     // a busy refresher has no such claim and cannot be displaced by an upload.

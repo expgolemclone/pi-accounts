@@ -6,6 +6,7 @@ import accountsExtension, { ACCOUNTS_STATUS_KEY, AccountStore, FAIL_CLOSED_API_K
 import { OAUTH_CREDENTIAL_READINESS_CHANNEL } from "../../src/oauth-credential-source.js";
 import { RuntimeAuthCoordinator } from "../../src/runtime-auth.js";
 import { ACCOUNT_SELECTION_ENTRY_TYPE } from "../../src/session-selection.js";
+import { readSharedSelection } from "../../src/shared-selection.js";
 import { InMemoryAccountStorageBackend } from "../../src/storage.js";
 import { isolateAccountEnvironment } from "../isolate-account-environment.js";
 import { createMockPi } from "../support.js";
@@ -673,7 +674,7 @@ test("credential mutation failure leaves the session selection and runtime uncha
     sessionManager,
   });
   await startSessionAndWaitForCurrentProvider(mock, context.ctx);
-  store.updateProvider = async () => {
+  store.updateAsync = async () => {
     throw new Error("credential disk unavailable: private-refresh\u001b[31m");
   };
   const removeContext = createInteractiveAccountContext(
@@ -689,6 +690,126 @@ test("credential mutation failure leaves the session selection and runtime uncha
   assert.equal(latestSessionSelections(sessionManager).anthropic, "work");
   assert.match(removeContext.notifications.at(-1)?.message ?? "", /Could not remove the account/);
   assert.doesNotMatch(JSON.stringify(removeContext.notifications), /private-refresh/);
+});
+
+test("revoked logins leave the pool in order, including a switch to an already synced provider", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { accounts: { old: credential("old", { expires: 0 }), work: credential("valid") } },
+      "openai-codex": { active: "work", accounts: { work: credential("codex", { expires: 0 }) } },
+    },
+  });
+  const openai = fakeProvider("openai");
+  const codex = fakeProvider("openai-codex");
+  codex.oauth.refresh = async () => {
+    throw new Error(
+      'OpenAI Codex token refresh failed (401): {"error":{"code":"refresh_token_reused","message":"secret"}}',
+    );
+  };
+  openai.oauth.refresh = async () => {
+    throw new Error('OpenAI OAuth token request failed (400): {"error":"invalid_grant","error_description":"secret"}');
+  };
+  const mock = createMockPi();
+  accountsExtension(mock.pi, { store, providers: [openai, codex] });
+  const { registry, keys } = runtimeHarness(mock);
+  const sessionManager = createTestSessionManager();
+  const { ctx, statuses, notifications, confirmCalls } = createInteractiveAccountContext({
+    sessionManager,
+    model: { provider: "openai-codex", id: "codex" },
+    modelRegistry: registry,
+  });
+  await startSessionAndWaitForCurrentProvider(mock, ctx);
+  const data = await store.readAsync();
+  assert.deepEqual(Object.keys(data.providers.openai.accounts), ["work"]);
+  assert.equal(data.providers.openai.active, "work");
+  assert.equal(data.providers["openai-codex"].accounts.work, undefined);
+  assert.equal(data.providers["openai-codex"].active, undefined);
+  assert.equal(keys.get("openai"), "access-valid");
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), "account:work (OpenAI)");
+  assert.equal(notifications.filter(({ message }) => /Removed/.test(message)).length, 2);
+  assert.doesNotMatch(JSON.stringify(notifications), /secret|refresh-codex|access-old/);
+  assert.equal(confirmCalls.length, 0);
+
+  await store.updateProvider("openai", (state) => {
+    state.accounts.work.expires = 0;
+    return state;
+  });
+  await mock.events.get("before_agent_start")?.[0]?.({}, ctx);
+  const empty = await store.readAsync();
+  assert.equal(empty.providers.openai.active, undefined);
+  assert.equal(empty.providers.openai.accounts.work, undefined);
+  assert.equal(readSharedSelection(empty)?.account, null);
+  assert.equal(statuses.get(ACCOUNTS_STATUS_KEY), undefined);
+  assert.equal(keys.get("openai"), FAIL_CLOSED_API_KEY);
+  assert.deepEqual(collectCredentialOffers(mock, sessionManager, "openai"), []);
+});
+
+test("selecting a revoked login in the menu does not report a failed request after switching providers", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.write({
+    version: 1,
+    providers: {
+      openai: { active: "good", accounts: { good: credential("good"), bad: credential("bad", { expires: 0 }) } },
+      "openai-codex": { accounts: { old: credential("old", { expires: 0 }) } },
+    },
+  });
+  const openai = fakeProvider("openai");
+  const codex = fakeProvider("openai-codex");
+  for (const provider of [openai, codex]) {
+    provider.oauth.refresh = async () => {
+      throw new Error("invalid_grant");
+    };
+  }
+  const mock = createMockPi();
+  accountsExtension(mock.pi, { store, providers: [openai, codex] });
+  const { registry, keys } = runtimeHarness(mock);
+  const { ctx, notifications } = createInteractiveAccountContext(
+    {
+      model: { provider: "openai", id: "gpt-5.5" },
+      modelRegistry: registry,
+      sessionManager: createTestSessionManager(),
+    },
+    { selections: ["Switch OpenAI account", "bad (OpenAI)"] },
+  );
+  await startSessionAndWaitForCurrentProvider(mock, ctx);
+  await mock.commands.get("accounts")?.handler("", ctx);
+  assert.equal(keys.get("openai"), "access-good");
+  assert.equal((await store.readProviderAsync("openai")).accounts.bad, undefined);
+  assert.equal((await store.readProviderAsync("openai-codex")).accounts.old, undefined);
+  assert.match(notifications.at(-1)?.message ?? "", /Removed.*old/);
+  assert.equal(
+    notifications.some(({ level }) => level === "error"),
+    false,
+  );
+});
+
+test("a revoked session login clears its selection without switching to a different named login", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.updateProvider("anthropic", () => ({
+    active: "work",
+    accounts: { work: credential("work", { expires: 1 }), personal: credential("personal") },
+  }));
+  const provider = fakeProvider("anthropic");
+  provider.oauth.refresh = async () => {
+    throw Object.assign(new Error("expired"), { code: "refresh_token_revoked" });
+  };
+  const mock = createMockPi();
+  accountsExtension(mock.pi, { store, providers: [provider] });
+  const { keys, registry } = runtimeHarness(mock);
+  const sessionManager = createTestSessionManager();
+  const { ctx } = createMockContext({
+    model: { provider: "anthropic", id: "claude" },
+    modelRegistry: registry,
+    sessionManager,
+  });
+  await startSessionAndWaitForCurrentProvider(mock, ctx);
+  const state = await store.readProviderAsync("anthropic");
+  assert.deepEqual(Object.keys(state.accounts), ["personal"]);
+  assert.equal(state.active, undefined);
+  assert.equal(latestSessionSelections(sessionManager).anthropic, null);
+  assert.equal(keys.has("anthropic"), false);
 });
 
 test("a removed session-selected credential fails closed until explicit recovery", async () => {
@@ -795,7 +916,7 @@ test("session replacement prevents a stale remove menu from deleting accounts", 
       anthropic: { active: "work", accounts: { work: credential("work") } },
     },
   });
-  const originalUpdate = store.updateProvider.bind(store);
+  const originalUpdate = store.updateAsync.bind(store);
   let markUpdateStarted!: () => void;
   const updateStarted = new Promise<void>((resolve) => {
     markUpdateStarted = resolve;
@@ -804,10 +925,10 @@ test("session replacement prevents a stale remove menu from deleting accounts", 
   const updateReleased = new Promise<void>((resolve) => {
     releaseUpdate = resolve;
   });
-  store.updateProvider = async (providerId, mutator) => {
+  store.updateAsync = async (...args) => {
     markUpdateStarted();
     await updateReleased;
-    return originalUpdate(providerId, mutator);
+    return originalUpdate(...args);
   };
   const mock = createMockPi();
   accountsExtension(mock.pi, {
@@ -1566,7 +1687,7 @@ test("refresh and auth derivation failures fail closed, redact secrets, and abor
   });
   const failing = fakeProvider("anthropic");
   failing.oauth.toAuth = async (current) => {
-    throw new Error(`bad ${current.access} and ${current.refresh}`);
+    throw new Error(`invalid_grant: bad ${current.access} and ${current.refresh}`);
   };
   const mock = createMockPi();
   accountsExtension(mock.pi, {
@@ -1587,6 +1708,7 @@ test("refresh and auth derivation failures fail closed, redact secrets, and abor
   assert.equal(keys.get("anthropic"), FAIL_CLOSED_API_KEY);
   assert.match(statuses.get(ACCOUNTS_STATUS_KEY) ?? "", /auth error/);
   assert.doesNotMatch(statuses.get(ACCOUNTS_STATUS_KEY) ?? "", /access-secret|refresh-secret/);
+  assert.ok((await store.readProviderAsync("anthropic")).accounts.work);
   await mock.events.get("turn_start")?.[0]?.({}, ctx);
   assert.equal(aborts, 1);
 

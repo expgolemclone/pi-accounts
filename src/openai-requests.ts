@@ -129,7 +129,8 @@ export class OpenAIRequests {
     }
   }
 
-  private cancelPending(ctx: ExtensionContext): void {
+  /** Reset the old recovery without invalidating a request still preparing its credentials. */
+  cancelRecovery(ctx: ExtensionContext): void {
     const session = this.sessions.get(ctx.sessionManager);
     session?.pending?.controller.abort();
     if (session) {
@@ -220,7 +221,7 @@ export class OpenAIRequests {
   registerLifecycle(): void {
     this.pi.on("input", (event, ctx) => {
       if (event.streamingBehavior) {
-        this.cancelPending(ctx);
+        this.cancelRecovery(ctx);
         return;
       }
       this.cancel(ctx, true);

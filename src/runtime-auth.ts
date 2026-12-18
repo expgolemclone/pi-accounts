@@ -9,14 +9,21 @@ import {
   type ProviderHeaders,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { credentialGeneration, defineOwn, getOwnCredential, type StoredCredential } from "./account-store.js";
+import {
+  type AccountStore,
+  credentialGeneration,
+  defineOwn,
+  getOwnCredential,
+  type ProviderAccountsData,
+  type StoredCredential,
+} from "./account-store.js";
 import type { AccountActivationErrorCode } from "./accounts-protocol.js";
 import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-verification.js";
 import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
 import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential-source.js";
+import { isRejectedGrant } from "./oauth-errors.js";
 import type { StreamWrapper } from "./quota-tracking.js";
-import { isOpenAIPoolProvider } from "./shared-selection.js";
-import type { StorageLockOptions } from "./storage.js";
+import { isOpenAIPoolProvider, removeStoredAccount } from "./shared-selection.js";
 
 export const RUNTIME_FAIL_CLOSED_API_KEY = "pi-accounts-auth-failed";
 const RUNTIME_HEADER_AUTH_SELECTOR = "pi-accounts-header-auth";
@@ -47,11 +54,6 @@ type RuntimeProviderRegistration =
   | { kind: "native"; provider: Provider }
   | { kind: "config"; config: RuntimeProviderConfig };
 
-type ProviderAccountState = {
-  active?: string;
-  accounts: Record<string, StoredCredential>;
-};
-
 type ActiveCredentialOffer = {
   credential: OAuthCredential;
   session: object;
@@ -62,17 +64,7 @@ type PendingCredentialOffer = ActiveCredentialOffer & {
   operation: number;
 };
 
-export type RuntimeAccountStore = {
-  readProviderAsync(providerId: AccountProviderId, signal?: AbortSignal): Promise<ProviderAccountState>;
-  updateProviderAsync(
-    providerId: AccountProviderId,
-    mutator: (state: ProviderAccountState) => Promise<ProviderAccountState>,
-    signal?: AbortSignal,
-    options?: StorageLockOptions,
-  ): Promise<ProviderAccountState>;
-};
-
-export type EnsureActiveProviderAuthResult =
+export type EnsureActiveProviderAuthResult = (
   | { status: "inactive"; providerId: AccountProviderId }
   | { status: "active"; providerId: AccountProviderId; accountName: string }
   | {
@@ -81,7 +73,8 @@ export type EnsureActiveProviderAuthResult =
       accountName: string;
       message: string;
       code?: AccountActivationErrorCode;
-    };
+    }
+) & { removedAccount?: string };
 
 function raceWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
@@ -111,13 +104,21 @@ function raceWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
+export function notifyRevokedLogin(ctx: ExtensionContext, provider: AccountProviderAdapter, name?: string): void {
+  const label = name === undefined ? "selected by PI_ACCOUNT" : `"${name}"`;
+  ctx.ui.notify(
+    `Removed ${provider.displayName} account ${label} from this PC: OAuth login is no longer valid.`,
+    "warning",
+  );
+}
+
 /**
  * Refresh an expired OAuth credential under the store lock. Once the network refresh starts,
  * ignore caller cancellation (bounded only by a dedicated timeout) so a rotated single-use
  * refresh token is always persisted before the lock is released.
  */
 export async function refreshStoredAccountCredential(
-  store: RuntimeAccountStore,
+  store: AccountStore,
   providerId: AccountProviderId,
   name: string,
   provider: AccountProviderAdapter,
@@ -125,19 +126,28 @@ export async function refreshStoredAccountCredential(
   now: number,
   signal: AbortSignal,
   expectedGeneration?: string,
-): Promise<ProviderAccountState> {
+): Promise<StoredCredential | "removed" | undefined> {
   signal.throwIfAborted();
-  const operation = store.updateProviderAsync(
-    providerId,
-    async (latest) => {
-      const current = getOwnCredential(latest.accounts, name);
+  let removed = false;
+  const operation = store.updateAsync(
+    async (data) => {
+      const state = data.providers[providerId];
+      const current = getOwnCredential(state?.accounts ?? {}, name);
       if (expectedGeneration !== undefined && credentialGeneration(current) !== expectedGeneration) {
         throw new Error("OpenAI candidate was replaced before probing.");
       }
-      if (!current || current.expires > now + REFRESH_SKEW_MS) return latest;
+      if (!current || current.expires > now + REFRESH_SKEW_MS) return data;
       signal.throwIfAborted();
-      const refresh = (credential: OAuthCredential) =>
-        resolveProviderOAuth(provider, ctx).refresh(credential, AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS));
+      const refresh = async (credential: OAuthCredential): Promise<OAuthCredential | "revoked"> => {
+        const oauth = resolveProviderOAuth(provider, ctx);
+        const timeout = AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS);
+        try {
+          return await oauth.refresh(credential, timeout);
+        } catch (error) {
+          if (credential.refresh.trim() && !timeout.aborted && isRejectedGrant(providerId, error)) return "revoked";
+          throw error;
+        }
+      };
       const refreshed =
         current.piAccountsDrive === undefined
           ? await refresh(current)
@@ -148,18 +158,27 @@ export async function refreshStoredAccountCredential(
               now + REFRESH_SKEW_MS,
               refresh,
             );
+      if (refreshed === "revoked") {
+        // Unlike a successful token rotation, a cancelled removal must not commit.
+        signal.throwIfAborted();
+        const outcome = removeStoredAccount(data, providerId, name);
+        removed = outcome.removed;
+        return outcome.data;
+      }
       const credential =
         isOpenAIPoolProvider(provider.id) && current.piAccountsGeneration
           ? { ...refreshed, piAccountsGeneration: current.piAccountsGeneration }
           : refreshed;
-      return { ...latest, accounts: defineOwn(latest.accounts, name, credential) };
+      state.accounts = defineOwn(state.accounts, name, credential);
+      return data;
     },
     signal,
     { commitAfterLock: true },
   );
   // If caller cancels after refresh started, keep persistence running without unhandled rejections.
   void operation.catch(() => undefined);
-  return raceWithSignal(operation, signal);
+  const data = await raceWithSignal(operation, signal);
+  return removed ? "removed" : getOwnCredential(data.providers[providerId]?.accounts ?? {}, name);
 }
 
 export class RuntimeAuthCoordinator {
@@ -182,7 +201,7 @@ export class RuntimeAuthCoordinator {
 
   async ensureActive(
     ctx: ExtensionContext,
-    store: RuntimeAccountStore,
+    store: AccountStore,
     selectedAccount: string | null,
     now = Date.now(),
     ownerSignal?: AbortSignal,
@@ -193,7 +212,7 @@ export class RuntimeAuthCoordinator {
     const runtimeOverride = this.controller.begin(ctx);
     const operationSignal = this.beginRefreshOperation();
     const refreshSignal = ownerSignal ? AbortSignal.any([operationSignal, ownerSignal]) : operationSignal;
-    let state: ProviderAccountState;
+    let state: ProviderAccountsData;
     try {
       refreshSignal.throwIfAborted();
       state = await store.readProviderAsync(this.provider.id, refreshSignal);
@@ -232,26 +251,11 @@ export class RuntimeAuthCoordinator {
 
     const active = selectedAccount;
     let credential = getOwnCredential(state.accounts, active);
-    if (!credential) {
-      if (!this.overlay.isCurrent(operation)) {
-        return { status: "inactive", providerId: this.provider.id };
-      }
-      return this.failClosed(
-        ctx,
-        operation,
-        runtimeOverride,
-        active,
-        new Error(`${this.provider.displayName} account "${active}" is no longer available.`),
-        undefined,
-        "account_not_found",
-      );
-    }
-
-    if (credential.expires <= now + REFRESH_SKEW_MS) {
-      let refreshError: unknown;
-      let current = state;
+    let removed = false;
+    if (credential && credential.expires <= now + REFRESH_SKEW_MS) {
+      let refreshed: StoredCredential | "removed" | undefined;
       try {
-        current = await refreshStoredAccountCredential(
+        refreshed = await refreshStoredAccountCredential(
           store,
           this.provider.id,
           active,
@@ -260,29 +264,8 @@ export class RuntimeAuthCoordinator {
           now,
           refreshSignal,
         );
-        credential = getOwnCredential(current.accounts, active) ?? credential;
       } catch (error) {
-        refreshError = error;
-        credential = getOwnCredential(current.accounts, active) ?? credential;
-      }
-      if (!this.overlay.isCurrent(operation)) {
-        return { status: "inactive", providerId: this.provider.id };
-      }
-      if (!getOwnCredential(current.accounts, active)) {
-        if (!this.overlay.isCurrent(operation)) {
-          return { status: "inactive", providerId: this.provider.id };
-        }
-        return this.failClosed(
-          ctx,
-          operation,
-          runtimeOverride,
-          active,
-          new Error(`${this.provider.displayName} account "${active}" is no longer available.`),
-          undefined,
-          "account_not_found",
-        );
-      }
-      if (refreshError !== undefined) {
+        if (!this.overlay.isCurrent(operation)) return { status: "inactive", providerId: this.provider.id };
         const selection = await this.selectedCredentialMatches(store, active, credential, refreshSignal);
         if (selection.error !== undefined) {
           return this.failClosed(
@@ -296,21 +279,27 @@ export class RuntimeAuthCoordinator {
           );
         }
         if (!selection.matches) {
-          if (!this.overlay.isCurrent(operation)) {
-            return { status: "inactive", providerId: this.provider.id };
-          }
+          if (!this.overlay.isCurrent(operation)) return { status: "inactive", providerId: this.provider.id };
           return this.ensureActive(ctx, store, active, now, ownerSignal);
         }
-        return this.failClosed(
-          ctx,
-          operation,
-          runtimeOverride,
-          active,
-          refreshError,
-          credential,
-          "authentication_failed",
-        );
+        return this.failClosed(ctx, operation, runtimeOverride, active, error, credential, "authentication_failed");
       }
+      if (!this.overlay.isCurrent(operation)) return { status: "inactive", providerId: this.provider.id };
+      removed = refreshed === "removed";
+      credential = refreshed === "removed" ? undefined : refreshed;
+    }
+    if (!credential) {
+      const result = await this.failClosed(
+        ctx,
+        operation,
+        runtimeOverride,
+        active,
+        new Error(`${this.provider.displayName} account "${active}" is no longer available.`),
+        undefined,
+        "account_not_found",
+      );
+      if (removed && result.status === "error") result.removedAccount = active;
+      return result;
     }
 
     let auth: ModelAuth;
@@ -646,7 +635,7 @@ export class RuntimeAuthCoordinator {
   }
 
   private async selectedCredentialMatches(
-    store: RuntimeAccountStore,
+    store: AccountStore,
     accountName: string,
     expected: StoredCredential,
     signal?: AbortSignal,

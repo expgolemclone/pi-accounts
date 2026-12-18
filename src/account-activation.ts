@@ -9,7 +9,7 @@ import type { AccountProviderId } from "./oauth.js";
 import { type EnsureActiveProviderAuthResult, redactTokenText } from "./runtime-auth.js";
 
 export type AccountActivationRequest = Omit<AccountsActivationRequest, "reply"> & { isCurrent?: () => boolean };
-export type AccountActivationOutcome = AccountActivationResult & { message?: string };
+export type AccountActivationOutcome = AccountActivationResult & { message?: string; removedAccount?: string };
 export type ActivateAccount = (request: AccountActivationRequest) => Promise<AccountActivationOutcome>;
 
 // A replacement sync belongs to the session, not the requesting consumer. Stop waiting on
@@ -105,6 +105,10 @@ export function createAccountActivation(
       // Routine model/turn syncs may replace this task without changing the selection.
       while (true) {
         const settled = await waitForActivation(task, activationSignal);
+        // Even if a successor is now active, the requested login is gone. The user was already notified.
+        if (settled?.removedAccount === request.account) {
+          return { ...error("account_not_found"), removedAccount: request.account };
+        }
         const staleAfterSync = unavailable();
         if (staleAfterSync) return staleAfterSync;
         if (!settled) return error("activation_failed");

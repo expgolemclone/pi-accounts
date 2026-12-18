@@ -94,6 +94,7 @@ async function fixture(
       "openai-codex": { accounts: { z: credentials(codexAccess) } },
     },
   });
+  const providers = { openai: adapter("openai"), "openai-codex": adapter("openai-codex") };
   const selection = new OpenAISelection(store);
   await selection.select(initial);
   const requests: RequestRecord[] = [];
@@ -151,7 +152,7 @@ async function fixture(
         accountsExtension(pi, {
           store,
           recoveryBackend: new FileAccountStorageBackend(join(directory, "recovery.json")),
-          providers: [adapter("openai"), adapter("openai-codex")],
+          providers: Object.values(providers),
           probe: async (_store, _adapters, _ctx, _model, candidate) => {
             probes.push(candidate);
             return "pong";
@@ -184,6 +185,8 @@ async function fixture(
   const errors: unknown[] = [];
   await session.bindExtensions({ onError: (error) => errors.push(error) });
   return {
+    store,
+    providers,
     session,
     manager,
     selection,
@@ -202,6 +205,41 @@ const routes = [
   { source: "openai", initial: { provider: "openai", account: "a" }, target: "openai-codex", targetAccount: "z" },
   { source: "openai-codex", initial: { provider: "openai-codex", account: "z" }, target: "openai", targetAccount: "a" },
 ] as const;
+
+test.each(routes)(
+  "a revoked $source login sends the original request once through $target",
+  async ({ source, initial, target, targetAccount }) => {
+    const h = await fixture(initial, source, new Set());
+    try {
+      await h.session.prompt("first");
+      h.providers[source].oauth.refresh = async () => {
+        throw new Error("invalid_grant");
+      };
+      await h.store.updateProvider(source, (state) => {
+        state.accounts[initial.account].expires = 0;
+        return state;
+      });
+      await h.session.prompt("second");
+      assert.deepEqual(
+        h.requests.map(({ provider, account }) => [provider, account]),
+        [
+          [source, initial.account],
+          [target, targetAccount],
+        ],
+      );
+      assert.equal(h.requests[1].authorization, target === "openai" ? "Bearer offline-a" : `Bearer ${codexAccess}`);
+      assert.equal(h.requests[1].accountId, target === "openai" ? null : "offline-codex");
+      assert.equal((await h.store.readProviderAsync(source)).accounts[initial.account], undefined);
+      assert.equal((await h.selection.ensure()).account, targetAccount);
+      assert.equal(h.manager.getEntries().filter((entry) => entry.type === "custom_message").length, 0);
+      assert.equal(h.session.getLastAssistantText(), "pool-ok");
+      assert.deepEqual(h.probes, []);
+      assert.deepEqual(h.errors, []);
+    } finally {
+      await h.cleanup();
+    }
+  },
+);
 
 test.each(routes)(
   "Pi compacts and retries an overflow routed from $source to $target",

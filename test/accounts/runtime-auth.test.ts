@@ -4,7 +4,7 @@ import { initTheme, ModelRegistry, ModelRuntime } from "@earendil-works/pi-codin
 import { beforeAll, test } from "vitest";
 import accountsExtension, { AccountStore, FAIL_CLOSED_API_KEY, type StoredCredential } from "../../src/accounts.js";
 import { createBuiltinProviderAdapters } from "../../src/oauth.js";
-import { RuntimeAuthCoordinator } from "../../src/runtime-auth.js";
+import { RuntimeAuthCoordinator, refreshStoredAccountCredential } from "../../src/runtime-auth.js";
 import { InMemoryAccountStorageBackend } from "../../src/storage.js";
 import { isolateAccountEnvironment } from "../isolate-account-environment.js";
 import { createMockPi } from "../support.js";
@@ -768,6 +768,130 @@ test("expired credentials refresh with a concrete signal and activate", async ()
   assert.equal(refreshSignal.aborted, false);
   assert.equal((await store.readProviderAsync("anthropic")).accounts.work?.access, "access-refreshed");
   assert.equal(keys.get("anthropic"), "access-refreshed");
+});
+
+test("ambiguous refresh failures never delete saved credentials or clear the default", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const original = await store.updateProvider("openai", () => ({
+    active: "work",
+    accounts: { work: credential("expired", { expires: 1 }) },
+  }));
+  const provider = fakeProvider("openai");
+  const coordinator = new RuntimeAuthCoordinator(provider);
+  const { ctx } = createMockContext({ modelRegistry: runtimeHarness(createMockPi()).registry });
+  for (const error of [
+    new Error("OpenAI OAuth token request failed (401): Unauthorized"),
+    new Error('OpenAI OAuth token request failed (403): {"error":{"message":"invalid_grant"}}'),
+    new Error('OpenAI OAuth token request failed (429): {"error":"invalid_grant"}'),
+    new Error('OpenAI OAuth token request failed (500): {"error":"invalid_grant"}'),
+    new Error(
+      'OpenAI OAuth token request failed (400): {"error":"invalid_client","error_description":"refresh_token_revoked"}',
+    ),
+    new Error("network error: invalid_grant"),
+    new Error("invalid_grant: diagnostic message, not a token response"),
+    Object.assign(new Error("invalid_grant"), { statusCode: 503 }),
+    Object.assign(new Error("invalid_grant"), { code: "ETIMEDOUT" }),
+    { code: "ETIMEDOUT", error: { code: "invalid_grant" } },
+    { status: 429, error: { code: "refresh_token_reused" } },
+    new DOMException("invalid_grant", "TimeoutError"),
+  ]) {
+    provider.oauth.refresh = async () => {
+      throw error;
+    };
+    assert.equal((await ensureStoredSelection(coordinator, ctx, store)).status, "error");
+    assert.deepEqual(await store.readProviderAsync("openai"), original);
+  }
+});
+
+test("ambiguous SDK errors during refresh cannot remove a login", async () => {
+  for (const [id, message] of [
+    ["meta", "Meta session expired (status 403). Run `/login meta` to sign in again."],
+    ["kimi-coding", "Kimi Code token refresh unauthorized (status 401)"],
+    // Copilot uses the same error format when the subsequent model catalog request fails.
+    ["github-copilot", '401 Unauthorized: {"error":"invalid_grant"}'],
+  ] as const) {
+    const store = new AccountStore(new InMemoryAccountStorageBackend());
+    const saved = await store.updateProvider(id, () => ({
+      active: "work",
+      accounts: { work: credential("expired", { expires: 0 }) },
+    }));
+    const provider = fakeProvider(id);
+    provider.oauth.refresh = async () => {
+      throw new Error(message);
+    };
+    const { ctx } = createMockContext({ modelRegistry: runtimeHarness(createMockPi()).registry });
+    const result = await ensureStoredSelection(new RuntimeAuthCoordinator(provider), ctx, store);
+    assert.equal(result.status, "error");
+    assert.deepEqual(await store.readProviderAsync(id), saved);
+  }
+});
+
+test("a rejected probe cannot delete a queued re-login or change another account's selection", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const sharedSelection = { provider: "openai", account: "current", revision: "original" };
+  await store.write({
+    version: 1,
+    sharedSelection,
+    providers: {
+      openai: {
+        active: "current",
+        accounts: {
+          current: credential("current"),
+          work: credential("old", { expires: 0, piAccountsGeneration: "old" }),
+        },
+      },
+    },
+  });
+  const provider = fakeProvider("openai");
+  const replacement = credential("new", { expires: 0, piAccountsGeneration: "new" });
+  let login!: Promise<unknown>;
+  provider.oauth.refresh = async () => {
+    login = store.updateProvider("openai", (state) => {
+      state.accounts.work = replacement;
+      return state;
+    });
+    throw new Error('OpenAI OAuth token request failed (401): {"error":{"code":"refresh_token_invalidated"}}');
+  };
+  const { ctx } = createMockContext();
+  const signal = new AbortController().signal;
+  const probe = () => refreshStoredAccountCredential(store, "openai", "work", provider, ctx, Date.now(), signal, "old");
+  assert.equal(await probe(), "removed");
+  await login;
+  await assert.rejects(probe(), /replaced/);
+  const data = await store.readAsync();
+  assert.equal(data.providers.openai.accounts.work.refresh, replacement.refresh);
+  assert.deepEqual(data.sharedSelection, sharedSelection);
+});
+
+test("a cancelled refresh cannot remove a login on a late invalid_grant", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const original = await store.updateProvider("openai", () => ({
+    active: "work",
+    accounts: { work: credential("expired", { expires: 1 }) },
+  }));
+  const provider = fakeProvider("openai");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const refreshing = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  provider.oauth.refresh = async () => {
+    started();
+    await gate;
+    throw new Error("invalid_grant");
+  };
+  const coordinator = new RuntimeAuthCoordinator(provider);
+  const { ctx, notifications } = createMockContext({ modelRegistry: runtimeHarness(createMockPi()).registry });
+  const task = ensureStoredSelection(coordinator, ctx, store);
+  await refreshing;
+  coordinator.invalidate(ctx);
+  release();
+  assert.equal((await task).status, "inactive");
+  assert.deepEqual(await store.readProviderAsync("openai"), original);
+  assert.deepEqual(notifications, []);
 });
 
 test("refresh invalidation returns inactive immediately while persisting started single-use refresh tokens", async () => {

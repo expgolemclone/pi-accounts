@@ -235,36 +235,39 @@ test("exact message-only quota recovers once and sends literal continue through 
   });
 });
 
-test("an expired candidate that cannot refresh is skipped before the real continuation uses the next account", async () => {
+test("recovery skips a transient refresh failure but removes a revoked candidate before continuing", async () => {
   const requests: string[] = [];
   const probes: string[] = [];
   const refresh = vi
     .spyOn(provider.oauth, "refresh")
-    .mockRejectedValue(new Error("refresh-token-rejected private-refresh-token"));
+    .mockRejectedValueOnce(new Error("refresh-token-rejected private-refresh-token"))
+    .mockRejectedValueOnce(new Error('OpenAI OAuth token request failed (400): {"error":"invalid_grant"}'));
   const h = await fixture(
     async (input, init) => {
       const name = new Request(input, init).headers.get("authorization")?.replace("Bearer offline-", "") ?? "";
       requests.push(name);
-      if (name === "c") return completed("recovered past expired credential");
+      if (name === "d") return completed("recovered past expired credential");
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
     async (...args) => {
       probes.push(args[4].account);
-      return args[4].account === "b" ? probeAccount(...args) : "pong";
+      return args[4].account === "d" ? "pong" : probeAccount(...args);
     },
     undefined,
-    ["a", "b", "c"],
+    ["a", "b", "c", "d"],
   );
   await use(h, async ({ session, store, selection, directory, manager }) => {
     await store.updateProvider("openai", (state) => {
-      assert.equal(state.accounts.b?.type, "oauth");
-      return { ...state, accounts: { ...state.accounts, b: { ...state.accounts.b, expires: 0 } } };
+      for (const name of ["b", "c"]) {
+        state.accounts[name].expires = 0;
+      }
+      return state;
     });
     await session.prompt("try the account after the expired credential");
-    assert.equal(refresh.mock.calls.length, 1);
-    assert.deepEqual(probes, ["b", "c"]);
-    assert.deepEqual(requests, ["a", "c"]);
-    assert.equal((await selection.ensure()).account, "c");
+    assert.equal(refresh.mock.calls.length, 2);
+    assert.deepEqual(probes, ["b", "c", "d"]);
+    assert.deepEqual(requests, ["a", "d"]);
+    assert.equal((await selection.ensure()).account, "d");
     assert.equal(session.getLastAssistantText(), "recovered past expired credential");
     assert.equal(session.isIdle, true);
     assert.equal(
@@ -274,7 +277,10 @@ test("an expired candidate that cannot refresh is skipped before the real contin
       1,
     );
     assert.doesNotMatch(await readFile(join(directory, "recovery.json"), "utf8"), /private-refresh-token/);
-    assert.equal((await store.readProviderAsync("openai")).accounts.b?.expires, 0);
+    const { accounts } = await store.readProviderAsync("openai");
+    assert.equal(accounts.b?.expires, 0);
+    assert.equal(accounts.c, undefined);
+    assert.ok(accounts.a);
   });
 });
 
@@ -488,24 +494,36 @@ test("contradictory SSE codes cannot enter recovery even when the SDK strips the
   });
 });
 
-test("an idle nested quota call may recover the selection but never submits unsolicited continue", async () => {
-  let probes = 0;
+test("an idle nested call can lose a revoked login, recover from quota and never send continue", async () => {
+  const keys: string[] = [];
+  const probes: string[] = [];
   const h = await fixture(
-    async () => new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 }),
-    async () => {
-      probes++;
+    async (input, init) => {
+      keys.push(new Request(input, init).headers.get("authorization") ?? "");
+      return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
+    },
+    async (_store, _adapters, _ctx, _model, candidate) => {
+      probes.push(candidate.account);
       return "pong";
     },
+    undefined,
+    ["a", "b", "c"],
   );
-  await use(h, async ({ runtime, selection, manager }) => {
+  await use(h, async ({ runtime, selection, manager, store }) => {
+    await store.updateProvider("openai", (state) => {
+      state.accounts.a.expires = 0;
+      return state;
+    });
+    vi.spyOn(provider.oauth, "refresh").mockRejectedValue(new Error("invalid_grant"));
     const model = runtime.getModel("openai", "gpt-4o");
     assert.ok(model);
     const result = await runtime.completeSimple(model, {
       messages: [{ role: "user", content: "nested", timestamp: 0 }],
     });
     assert.equal(result.stopReason, "error");
-    assert.equal(probes, 1);
-    assert.equal((await selection.ensure()).account, "b");
+    assert.deepEqual(keys, ["Bearer offline-b"]);
+    assert.deepEqual(probes, ["c"]);
+    assert.equal((await selection.ensure()).account, "c");
     assert.equal(manager.getEntries().filter((entry) => entry.type === "custom_message").length, 0);
   });
 });

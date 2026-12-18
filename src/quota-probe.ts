@@ -3,12 +3,12 @@ import { pathToFileURL } from "node:url";
 import type { Api, Model, ModelAuth, ProviderStreams } from "@earendil-works/pi-ai";
 import { type ExtensionContext, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { createJiti } from "jiti";
-import { type AccountStore, credentialGeneration, getOwnCredential, type StoredCredential } from "./account-store.js";
+import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.js";
 import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
 import { captureQuotaEvidence, isPoolQuotaError } from "./quota-errors.js";
 import { QuotaRecoveryError } from "./quota-failure.js";
 import { isNativePoolModel } from "./quota-tracking.js";
-import { refreshStoredAccountCredential } from "./runtime-auth.js";
+import { notifyRevokedLogin, refreshStoredAccountCredential } from "./runtime-auth.js";
 import type { OpenAIPoolCandidate, OpenAIPoolProviderId } from "./shared-selection.js";
 
 const PROBE_INFERENCE_TIMEOUT_MS = 60_000;
@@ -153,7 +153,7 @@ export async function probeAccount(
   }
   const generation = credentialGeneration(expected);
   if (!generation) throw new QuotaRecoveryError("credential");
-  const state = await refreshStoredAccountCredential(
+  const credential = await refreshStoredAccountCredential(
     store,
     candidate.provider,
     candidate.account,
@@ -167,7 +167,10 @@ export async function probeAccount(
     throw new QuotaRecoveryError("credential");
   });
   signal.throwIfAborted();
-  const credential = getOwnCredential(state.accounts, candidate.account);
+  if (credential === "removed") {
+    notifyRevokedLogin(ctx, adapter, candidate.account);
+    throw new QuotaRecoveryError("credential");
+  }
   if (!credential || credentialGeneration(credential) !== generation) {
     throw new QuotaRecoveryError("credential");
   }
