@@ -210,9 +210,9 @@ export async function showAccountsMenu(
       if (!credential) continue;
       const confirmed = await ctx.ui.confirm(
         "Remove account",
-        credential.piAccountsDrive === undefined
+        credential.piAccountsGitHub === undefined
           ? `Remove ${option.adapter.displayName} account "${option.accountName}"?`
-          : `Remove ${option.adapter.displayName} account "${option.accountName}" from this PC? The Google Drive copy will remain.`,
+          : `Remove ${option.adapter.displayName} account "${option.accountName}" from this PC? The GitHub copy will remain.`,
         { signal: owner.signal },
       );
       if (confirmed && isCurrent()) {

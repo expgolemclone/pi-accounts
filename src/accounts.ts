@@ -16,7 +16,7 @@ import {
   type StoredCredential,
 } from "./account-store.js";
 import { registerAccountsProtocol } from "./accounts-protocol.js";
-import { completeDriveCommand } from "./drive/actions.js";
+import { completeGitHubCommand } from "./github/actions.js";
 import {
   type AccountProviderAdapter,
   type AccountProviderId,
@@ -816,16 +816,29 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Manage OAuth accounts. Use /accounts drive to share OpenAI logins via Google Drive.",
-    getArgumentCompletions: completeDriveCommand,
+    description: "Manage OAuth accounts. Use /accounts github to share OpenAI logins via GitHub.",
+    getArgumentCompletions: completeGitHubCommand,
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
       const menuOwner = getMenuOwner(owner);
       if (!menuOwner.isCurrent()) return;
       const command = args.trim().replace(/\s+/g, " ");
-      if (command === "drive" || command.startsWith("drive ")) {
-        const { runDriveCommand } = await import("./drive/menu.js");
-        if (menuOwner.isCurrent()) await runDriveCommand(command, ctx, store, menuOwner.signal);
+      if (command === "github" || command.startsWith("github ")) {
+        const { runGitHubCommand } = await import("./github/menu.js");
+        if (menuOwner.isCurrent()) {
+          const previousRevision = readSharedSelectionSnapshot(store);
+          await runGitHubCommand(command, ctx, store, menuOwner.signal);
+          if (
+            menuOwner.isCurrent() &&
+            !hasEnvironmentSelection(owner) &&
+            readSharedSelectionSnapshot(store) !== previousRevision
+          ) {
+            for (const poolProvider of openaiPoolProviders) {
+              await syncProvider(poolProvider.id, ctx, owner, menuOwner.signal);
+              if (!menuOwner.isCurrent()) break;
+            }
+          }
+        }
         return;
       }
       const { showAccountsMenu } = await import("./account-menu.js");
@@ -889,9 +902,9 @@ async function loginAccount(
   if (existing) {
     const confirmed = await ctx.ui.confirm(
       "Replace account",
-      existing.piAccountsDrive === undefined
+      existing.piAccountsGitHub === undefined
         ? `${adapter.displayName} account "${parsed.name}" already exists. Replace it?`
-        : `Replace "${parsed.name}" on this PC? Run /accounts drive upload to update the shared login.`,
+        : `Replace "${parsed.name}" on this PC? Run /accounts github upload to update the shared login.`,
     );
     if (!confirmed || !isCurrent()) return;
   }
@@ -1247,6 +1260,14 @@ function resolveOpenAIPoolStatusResult(
     if (result?.status === "error") return { providerId: id, result };
   }
   return current ? { providerId: currentProviderId, result: current } : undefined;
+}
+
+function readSharedSelectionSnapshot(store: AccountStore): string | undefined {
+  try {
+    return readSharedSelection(store.readSnapshot())?.revision;
+  } catch {
+    return undefined;
+  }
 }
 
 function hasEnvironmentSelection(owner: SessionSelectionOwner): boolean {

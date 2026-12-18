@@ -149,10 +149,10 @@ export async function refreshStoredAccountCredential(
         }
       };
       const refreshed =
-        current.piAccountsDrive === undefined
+        current.piAccountsGitHub === undefined
           ? await refresh(current)
-          : await (await import("./drive/refresh.js")).refreshDriveAccount(
-              current.piAccountsDrive,
+          : await (await import("./github/refresh.js")).refreshGitHubAccount(
+              current.piAccountsGitHub,
               providerId,
               name,
               now + REFRESH_SKEW_MS,
