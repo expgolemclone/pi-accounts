@@ -52,16 +52,14 @@ type ProviderAccountState = {
   accounts: Record<string, StoredCredential>;
 };
 
-type PendingCredentialOffer = {
-  accountName: string;
-  credential: StoredCredential;
-  operation: number;
-  session: object;
-};
-
 type ActiveCredentialOffer = {
   credential: OAuthCredential;
   session: object;
+};
+
+type PendingCredentialOffer = ActiveCredentialOffer & {
+  accountName: string;
+  operation: number;
 };
 
 export type RuntimeAccountStore = {
@@ -136,7 +134,7 @@ export async function refreshStoredAccountCredential(
       if (expectedGeneration !== undefined && credentialGeneration(current) !== expectedGeneration) {
         throw new Error("OpenAI candidate was replaced before probing.");
       }
-      if (current?.type !== "oauth" || current.expires > now + REFRESH_SKEW_MS) return latest;
+      if (!current || current.expires > now + REFRESH_SKEW_MS) return latest;
       signal.throwIfAborted();
       const refresh = (credential: OAuthCredential) =>
         resolveProviderOAuth(provider, ctx).refresh(credential, AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS));
@@ -249,7 +247,7 @@ export class RuntimeAuthCoordinator {
       );
     }
 
-    if (credential.type === "oauth" && credential.expires <= now + REFRESH_SKEW_MS) {
+    if (credential.expires <= now + REFRESH_SKEW_MS) {
       let refreshError: unknown;
       let current = state;
       try {
@@ -318,14 +316,8 @@ export class RuntimeAuthCoordinator {
     let auth: ModelAuth;
     let runtimeApiKey: string;
     try {
-      if (credential.type === "api_key") {
-        if (!this.provider.supportsApiKey) throw new Error(`${this.provider.displayName} does not support API keys.`);
-        auth = { apiKey: credential.key };
-        runtimeApiKey = credential.key;
-      } else {
-        auth = await resolveProviderOAuth(this.provider, ctx).toAuth(credential);
-        runtimeApiKey = validateModelAuth(auth, this.provider);
-      }
+      auth = await resolveProviderOAuth(this.provider, ctx).toAuth(credential);
+      runtimeApiKey = validateModelAuth(auth, this.provider);
     } catch (error) {
       const selection = await this.selectedCredentialMatches(store, active, credential, refreshSignal);
       if (selection.error !== undefined) {
@@ -371,11 +363,7 @@ export class RuntimeAuthCoordinator {
         throw new Error(`Pi did not retain the runtime ${this.provider.displayName} credential.`);
       }
       refreshSignal.throwIfAborted();
-      const catalogModelIds = await this.refreshModelCatalog(
-        ctx,
-        refreshSignal,
-        `account:${credentialSecret(credential)}`,
-      );
+      const catalogModelIds = await this.refreshModelCatalog(ctx, refreshSignal, `account:${credential.access}`);
       if (catalogModelIds) availableModelIds = catalogModelIds;
       await this.rebindRefreshedModel(ctx, operation);
       if (!this.overlay.isCurrent(operation)) {
@@ -409,7 +397,7 @@ export class RuntimeAuthCoordinator {
       if (!this.overlay.isCurrent(operation)) {
         return { status: "inactive", providerId: this.provider.id };
       }
-      const credentialClone = credential.type === "api_key" ? { ...credential } : cloneOAuthCredential(credential);
+      const credentialClone = cloneOAuthCredential(credential);
       if (!credentialClone) {
         throw new Error(`${this.provider.displayName} credential could not be cloned safely.`);
       }
@@ -454,7 +442,7 @@ export class RuntimeAuthCoordinator {
     ) {
       throw new Error(`${this.provider.displayName} could not identify the credential applied to this session.`);
     }
-    return `${pending.accountName}:${credentialSecret(pending.credential)}`;
+    return `${pending.accountName}:${pending.credential.access}`;
   }
 
   publishCredentialOffer(ctx: ExtensionContext, result: EnsureActiveProviderAuthResult, activeIdentity: string): void {
@@ -464,11 +452,8 @@ export class RuntimeAuthCoordinator {
     if (result.status !== "active" || !pending) return;
     if (pending.session !== ctx.sessionManager || pending.accountName !== result.accountName) return;
     if (!this.overlay.isCurrent(pending.operation)) return;
-    if (activeIdentity !== `${pending.accountName}:${credentialSecret(pending.credential)}`) return;
-    if (pending.credential.type !== "oauth") return;
-    const credential = cloneOAuthCredential(pending.credential);
-    if (!credential) return;
-    this.activeCredentialOffer = { credential, session: pending.session };
+    if (activeIdentity !== `${pending.accountName}:${pending.credential.access}`) return;
+    this.activeCredentialOffer = pending;
   }
 
   offerCredential(data: unknown): void {
@@ -1169,7 +1154,6 @@ function validateModelAuth(auth: unknown, provider: AccountProviderAdapter): str
 }
 
 function readAvailableModelIds(credential: StoredCredential): string[] | undefined {
-  if (credential.type === "api_key") return undefined;
   if (!Object.hasOwn(credential, "availableModelIds")) return undefined;
   const value = credential.availableModelIds;
   if (
@@ -1322,15 +1306,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function credentialSecret(credential: StoredCredential): string {
-  return credential.type === "api_key" ? credential.key : credential.access;
-}
-
 function redactCredentialError(error: unknown, credential: StoredCredential): string {
-  return redactTokenText(
-    error instanceof Error ? error.message : String(error),
-    credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh],
-  );
+  return redactTokenText(errorMessage(error), [credential.access, credential.refresh]);
 }
 
 export function redactTokenText(text: string, exactSecrets: readonly string[] = []): string {

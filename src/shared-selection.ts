@@ -62,9 +62,7 @@ export function orderOpenAIPoolCandidates(
   data: AccountsData,
   current: { provider?: OpenAIPoolProviderId; account: string | null } | undefined,
 ): OpenAIPoolCandidate[] {
-  const candidates = listOpenAIPoolAccounts(data)
-    .filter(({ credential }) => credential.type === "oauth")
-    .map(({ provider, account }) => ({ provider, account }));
+  const candidates = listOpenAIPoolAccounts(data).map(({ provider, account }) => ({ provider, account }));
   if (!current || current.account === null) return candidates;
   const index = candidates.findIndex((candidate) => samePoolCandidate(candidate, current));
   if (index === -1) return candidates;
@@ -112,10 +110,7 @@ export function chooseOpenAIAccount(
   draw: (max: number) => number = randomInt,
 ): OpenAIPoolCandidate | undefined {
   const candidates = listOpenAIPoolAccounts(data)
-    .filter(
-      ({ provider, account, credential }) =>
-        credential.type === "oauth" && !attempted.has(poolCandidateKey({ provider, account })),
-    )
+    .filter((candidate) => !attempted.has(poolCandidateKey(candidate)))
     .map(({ provider, account }) => ({ provider, account }));
   return candidates.length ? candidates[draw(candidates.length)] : undefined;
 }

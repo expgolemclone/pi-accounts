@@ -12,42 +12,11 @@ import {
 export const ACCOUNTS_FILE = "pi-accounts.json";
 const ACCOUNT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
-export type StoredOAuthCredential = OAuthCredential;
-
-export type StoredApiKeyCredential = {
-  type: "api_key";
-  key: string;
-  access?: never;
-  refresh?: never;
-  expires?: never;
-  [key: string]: unknown;
-};
-
-export type StoredCredential = StoredOAuthCredential | StoredApiKeyCredential;
+export type StoredCredential = OAuthCredential;
 
 export function credentialGeneration(credential: StoredCredential | undefined): string | undefined {
   const generation = credential?.piAccountsGeneration;
   return typeof generation === "string" && generation.length > 0 ? generation : undefined;
-}
-
-export function normalizeApiKeyCredential(key: string): StoredApiKeyCredential {
-  if (!key.trim() || /[\s\p{Cc}\p{Cf}]/u.test(key)) {
-    throw new Error("API key must be non-empty and contain no whitespace or control characters.");
-  }
-  return { type: "api_key", key };
-}
-
-function normalizeAccountCredential(value: unknown, name: string): StoredCredential {
-  if (isRecord(value) && value.type === "api_key") {
-    const cloned = cloneJsonValue(value, new Set(), `${name} credential`) as Record<string, unknown>;
-    if (typeof cloned.key !== "string") throw new Error("API key credential is missing key.");
-    normalizeApiKeyCredential(cloned.key);
-    if (["access", "refresh", "expires"].some((field) => Object.hasOwn(cloned, field))) {
-      throw new Error("API key credential must not contain OAuth fields.");
-    }
-    return cloned as StoredApiKeyCredential;
-  }
-  return normalizeStoredCredential(value, name);
 }
 
 export type ProviderAccountsData = {
@@ -242,7 +211,7 @@ function normalizeProviderState(value: unknown): ProviderAccountsData {
     Object.defineProperty(accounts, name, {
       configurable: true,
       enumerable: true,
-      value: normalizeAccountCredential(credential, name),
+      value: normalizeStoredCredential(credential, name),
       writable: true,
     });
   }
@@ -252,7 +221,7 @@ function normalizeProviderState(value: unknown): ProviderAccountsData {
   return state;
 }
 
-export function normalizeStoredCredential(value: unknown, accountName: string): StoredOAuthCredential {
+export function normalizeStoredCredential(value: unknown, accountName: string): StoredCredential {
   const cloned = cloneJsonValue(value, new Set(), `${accountName} credential`);
   if (!isRecord(cloned)) {
     throw new Error(`Invalid accounts data: ${accountName} credential must be an object.`);
@@ -275,7 +244,7 @@ export function normalizeStoredCredential(value: unknown, accountName: string): 
     value: "oauth",
     writable: true,
   });
-  return cloned as StoredOAuthCredential;
+  return cloned as StoredCredential;
 }
 
 function cloneJsonValue(value: unknown, seen: Set<object>, path: string): unknown {

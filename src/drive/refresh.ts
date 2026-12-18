@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readPrivateFileSync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
-import type { StoredOAuthCredential } from "../account-store.js";
+import type { StoredCredential } from "../account-store.js";
 import type { AccountProviderId } from "../oauth.js";
 import { DriveError, fileId, driveFiles as files } from "./files.js";
 import {
@@ -22,8 +22,8 @@ export async function refreshDriveAccount(
   provider: AccountProviderId,
   account: string,
   expiresBefore: number,
-  refresh: (credential: StoredOAuthCredential) => Promise<StoredOAuthCredential>,
-): Promise<StoredOAuthCredential> {
+  refresh: (credential: StoredCredential) => Promise<StoredCredential>,
+): Promise<StoredCredential> {
   const id = fileId(reference);
   const pending = join(getAgentDir(), `pi-accounts-drive-${id}.pending`);
   const checked = (record: SharedLogin) => {
@@ -67,7 +67,7 @@ export async function refreshDriveAccount(
     }
     throw new DriveError("Another PC claimed this login. Retry on that PC or sign in again. No token was reused.");
   }
-  let credential: StoredOAuthCredential;
+  let credential: StoredCredential;
   try {
     credential = transferable(await refresh(current.credential));
   } catch {

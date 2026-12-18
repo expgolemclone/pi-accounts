@@ -39,7 +39,6 @@ test("built-in provider adapters preserve each provider's complete OAuth auth sh
   for (const id of ["openai", "meta"] as const) {
     assert.deepEqual(await byId.get(id)?.oauth.toAuth(base), { apiKey: "access-contract" });
     assert.equal(byId.get(id)?.requiresApiKeyBridge, false);
-    assert.equal(byId.get(id)?.supportsApiKey, true);
   }
   const providersModuleId = "@earendil-works/pi-ai/providers/all";
   const { builtinProviders } = await import(providersModuleId);
@@ -50,10 +49,6 @@ test("built-in provider adapters preserve each provider's complete OAuth auth sh
       .map((provider: { id: string }) => provider.id)
       .sort(),
   );
-  for (const provider of builtinProviders()) {
-    const adapter = byId.get(provider.id);
-    if (adapter) assert.equal(adapter.supportsApiKey, !!provider.auth.apiKey);
-  }
   assert.equal(typeof byId.get("openai-codex")?.invalidateConnections, "function");
   assert.deepEqual(await byId.get("openai-codex")?.oauth.toAuth(base), {
     apiKey: "access-contract",

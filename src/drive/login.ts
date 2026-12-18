@@ -1,17 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
-import { normalizeStoredCredential, parseAccountName, type StoredOAuthCredential } from "../account-store.js";
+import { normalizeStoredCredential, parseAccountName, type StoredCredential } from "../account-store.js";
 import { isOpenAIPoolProvider, type OpenAIPoolCandidate } from "../shared-selection.js";
 import { DriveError, driveFiles, fileId } from "./files.js";
 
 export type SharedLogin = OpenAIPoolCandidate & {
   id: string;
-  credential: StoredOAuthCredential;
+  credential: StoredCredential;
   claim: string;
   previous?: string;
 };
 
 // Keep provider extensions, local selection and generation metadata off Drive.
-export function transferable(value: unknown): StoredOAuthCredential {
+export function transferable(value: unknown): StoredCredential {
   const { access, refresh, expires, clientId, scopes, accountId } = normalizeStoredCredential(value, "Google Drive");
   if (!refresh) throw new DriveError("This login has no refresh token. Sign in again before sharing.");
   return {
@@ -76,7 +76,7 @@ export async function claimCurrent(observed: SharedLogin): Promise<boolean> {
   }
 }
 
-export function cachedCredential(id: string, credential: StoredOAuthCredential): StoredOAuthCredential {
+export function cachedCredential(id: string, credential: StoredCredential): StoredCredential {
   // The rotating token is authoritative on Drive. Older Pi processes must not rotate a cached copy.
   return { ...credential, refresh: "", piAccountsDrive: id };
 }

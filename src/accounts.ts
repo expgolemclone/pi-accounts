@@ -12,7 +12,6 @@ import {
   defineOwn,
   defineOwnMap,
   getOwnCredential,
-  normalizeApiKeyCredential,
   normalizeStoredCredential,
   parseAccountName,
   type StoredCredential,
@@ -69,9 +68,7 @@ export {
   type ProviderAccountsData,
   parseAccountName,
   parseAccountsData,
-  type StoredApiKeyCredential,
   type StoredCredential,
-  type StoredOAuthCredential,
 } from "./account-store.js";
 
 export const ACCOUNTS_STATUS_KEY = "accounts";
@@ -544,7 +541,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
           if (
             !auth.ok ||
             auth.apiKey === RUNTIME_FAIL_CLOSED_API_KEY ||
-            (credential && auth.apiKey !== (credential.type === "oauth" ? credential.access : credential.key))
+            (credential && auth.apiKey !== credential.access)
           ) {
             throw new Error("Shared OpenAI account authentication conflicts with the effective request.");
           }
@@ -605,7 +602,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
             displayName: adapter.displayName,
             accounts: Object.entries(state?.accounts ?? {}).map(([name, credential]) => ({
               name,
-              kind: credential.type === "api_key" ? ("api-key" as const) : ("oauth" as const),
+              kind: credential.type,
             })),
             ...(state?.active ? { defaultAccount: state.active } : {}),
           };
@@ -804,7 +801,7 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Manage OAuth and API key accounts. Use /accounts drive to share OpenAI logins via Google Drive.",
+    description: "Manage OAuth accounts. Use /accounts drive to share OpenAI logins via Google Drive.",
     getArgumentCompletions: completeDriveCommand,
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
@@ -824,8 +821,8 @@ function createAccountCommand(
         adapters,
         owner,
         {
-          login: (adapter, name, signal, isCurrent, method) =>
-            loginAccount(ctx, store, adapter, name, signal, syncProvider, activateAccount, owner, isCurrent, method),
+          login: (adapter, name, signal, isCurrent) =>
+            loginAccount(ctx, store, adapter, name, signal, syncProvider, activateAccount, owner, isCurrent),
           switch: (adapter, name, signal, isCurrent) =>
             switchAccount(ctx, adapter, name, signal, activateAccount, owner, isCurrent),
           remove: (adapter, name, signal, isCurrent) =>
@@ -861,7 +858,6 @@ async function loginAccount(
   activateAccount: ActivateAccount,
   session: SessionSelectionOwner,
   isCurrent: () => boolean,
-  method: "oauth" | "api_key" = "oauth",
 ): Promise<void> {
   const parsed = parseAccountName(nameArg);
   if (!parsed.ok) return ctx.ui.notify(parsed.error, "warning");
@@ -887,17 +883,8 @@ async function loginAccount(
   }
   ctx.ui.notify(`Starting ${adapter.displayName} login for "${parsed.name}".`, "info");
   let credentialSaved = false;
-  let enteredKey: string | undefined;
   try {
-    let credential: StoredCredential;
-    if (method === "api_key") {
-      if (!adapter.supportsApiKey) throw new Error(`${adapter.displayName} does not support API keys.`);
-      enteredKey = await ctx.ui.input(`${adapter.displayName} API key (visible input):`, "", { signal });
-      if (enteredKey === undefined || !isCurrent() || signal.aborted) return;
-      credential = normalizeApiKeyCredential(enteredKey);
-    } else {
-      credential = normalizeStoredCredential(await loginWithOAuthUI(ctx, adapter, signal), parsed.name);
-    }
+    let credential = normalizeStoredCredential(await loginWithOAuthUI(ctx, adapter, signal), parsed.name);
     if (!isCurrent()) return;
     if (isOpenAIPoolProvider(adapter.id)) credential = { ...credential, piAccountsGeneration: randomUUID() };
     await store.updateProvider(adapter.id, (state) =>
@@ -928,7 +915,7 @@ async function loginAccount(
     );
   } catch (error) {
     if (!isCurrent()) return;
-    const message = redactTokenText(errorMessage(error), enteredKey ? [enteredKey] : []);
+    const message = redactTokenText(errorMessage(error));
     ctx.ui.notify(
       credentialSaved
         ? `${adapter.displayName} account "${parsed.name}" was saved, but this session could not select it: ${message}`

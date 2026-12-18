@@ -168,7 +168,7 @@ export async function probeAccount(
   });
   signal.throwIfAborted();
   const credential = getOwnCredential(state.accounts, candidate.account);
-  if (credential?.type !== "oauth" || credentialGeneration(credential) !== generation) {
+  if (!credential || credentialGeneration(credential) !== generation) {
     throw new QuotaRecoveryError("credential");
   }
   const auth = await resolveProviderOAuth(adapter, ctx)

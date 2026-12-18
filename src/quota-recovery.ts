@@ -256,7 +256,7 @@ export class QuotaRecovery {
             "All OpenAI OAuth accounts were tried. No automatic retry was scheduled. Send a new request to retry.",
         };
       const credential = getPoolCredential(accountsData, candidate);
-      if (credential?.type !== "oauth") continue;
+      if (!credential) continue;
       const generation = credentialGeneration(credential);
       if (!generation) throw new Error("OpenAI probe account unavailable.");
       const watchController = new AbortController();

@@ -33,7 +33,7 @@ async function fixture(id: AccountProviderId, api?: string) {
   const store = new AccountStore(new InMemoryAccountStorageBackend());
   await store.updateProvider(id, () => ({
     active: "work",
-    accounts: { work: { type: "api_key", key }, subscription: oauth },
+    accounts: { work: oauth },
   }));
   const mock = createMockPi();
   const coordinator = new RuntimeAuthCoordinator(provider);
@@ -46,16 +46,7 @@ async function fixture(id: AccountProviderId, api?: string) {
   return { registry, provider, model, store, mock, coordinator, context };
 }
 
-for (const id of [
-  "openai",
-  "meta",
-  "anthropic",
-  "github-copilot",
-  "kimi-coding",
-  "openrouter",
-  "radius",
-  "xai",
-] as const) {
+for (const id of ["openai", "meta", "anthropic", "github-copilot", "openrouter", "radius", "xai"] as const) {
   for (const scope of ["provider", "model"] as const) {
     test(`${id} fails closed for conflicting ${scope} authentication without rewriting configuration`, async () => {
       const f = await fixture(id);
@@ -89,7 +80,6 @@ for (const [id, api, header] of [
   ["openai", "openai-responses", "api-key"],
   ["openrouter", "openai-completions", "api-key"],
   ["anthropic", "anthropic-messages", "x-api-key"],
-  ["kimi-coding", "openai-completions", "api-key"],
 ] as const) {
   test(`${id} detects a case-insensitive ${header} override`, async () => {
     const f = await fixture(id, api);
@@ -101,19 +91,17 @@ for (const [id, api, header] of [
   });
 }
 
-for (const account of ["work", "subscription"]) {
-  test(`${account} verifies non-selected models as well as the first model`, async () => {
-    const f = await fixture("openai");
-    const models = f.registry.getAll().filter((model) => model.provider === "openai");
-    const later = models.at(-1);
-    assert.ok(later && later.id !== f.model.id);
-    f.registry.registerProvider("openai", { models: [{ ...later, headers: { authorization: `Bearer ${otherKey}` } }] });
-    const result = await f.coordinator.ensureActive(f.context(), f.store, account);
-    assert.equal(result.status, "error");
-    assert.doesNotMatch(JSON.stringify(result), /sk-named-fixture|sk-other-fixture/);
-    await f.coordinator.clear(f.context());
-  });
-}
+test("verifies non-selected models as well as the first model", async () => {
+  const f = await fixture("openai");
+  const models = f.registry.getAll().filter((model) => model.provider === "openai");
+  const later = models.at(-1);
+  assert.ok(later && later.id !== f.model.id);
+  f.registry.registerProvider("openai", { models: [{ ...later, headers: { authorization: `Bearer ${otherKey}` } }] });
+  const result = await f.coordinator.ensureActive(f.context(), f.store, "work");
+  assert.equal(result.status, "error");
+  assert.doesNotMatch(JSON.stringify(result), /sk-named-fixture|sk-other-fixture/);
+  await f.coordinator.clear(f.context());
+});
 
 test("Kimi checks only models offered to the selected OAuth account", async () => {
   const f = await fixture("kimi-coding");
@@ -143,7 +131,7 @@ test("Kimi checks only models offered to the selected OAuth account", async () =
 });
 
 for (const scope of ["provider", "model"] as const) {
-  test(`models.json ${scope} authentication cannot silently displace a named key`, async () => {
+  test(`models.json ${scope} authentication cannot silently displace a named OAuth account`, async () => {
     const root = await mkdtemp(join(tmpdir(), "accounts-auth-"));
     try {
       const modelsPath = join(root, "models.json");

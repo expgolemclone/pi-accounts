@@ -35,12 +35,11 @@ const poolData = (
   },
 });
 
-test("random indexing spans OpenAI and Codex OAuth accounts, excluding API keys and attempted candidates", () => {
+test("random indexing spans OpenAI and Codex OAuth accounts, excluding attempted candidates", () => {
   const data = poolData(
     {
       a: credential("a"),
       b: credential("b"),
-      key: { type: "api_key", key: "sk-offline" },
     },
     {
       c: credential("c"),

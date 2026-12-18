@@ -37,7 +37,6 @@ export type AccountProviderAdapter = {
   displayName: string;
   oauth: ProviderOwnedOAuth;
   requiresApiKeyBridge: boolean;
-  supportsApiKey?: boolean;
   runtimeAuthMode: "api-key" | "authorization-header";
   refreshModelCatalogAfterAuth?: boolean;
   resolveOAuth?: (ctx: Pick<ExtensionContext, "modelRegistry">) => ProviderOwnedOAuth;
@@ -63,7 +62,7 @@ export function createBuiltinProviderAdapters(
   } = {},
 ): AccountProviderAdapter[] {
   const loader = options.loader ?? defaultProviderModuleLoader;
-  const adapters: AccountProviderAdapter[] = [
+  return [
     {
       id: "openai",
       displayName: "OpenAI",
@@ -135,7 +134,6 @@ export function createBuiltinProviderAdapters(
       oauth: createLazyProviderOwnedOAuth("xai", loader),
     },
   ];
-  return adapters.map((adapter) => ({ ...adapter, supportsApiKey: adapter.id !== "openai-codex" }));
 }
 
 export function resolveProviderOAuth(

@@ -14,7 +14,6 @@ import {
 } from "./shared-selection.js";
 
 const LOGIN_ACTION = "Login new account";
-const API_KEY_ACTION = "Add API key account";
 const DEFAULT_ACTION = "Set default account";
 const REMOVE_ACTION = "Remove account";
 const SWITCH_PROVIDER_ACTION = "Switch provider account";
@@ -34,13 +33,7 @@ type AccountMenuOwner = {
 };
 
 type AccountMenuHandlers = {
-  login(
-    adapter: AccountProviderAdapter,
-    name: string,
-    signal: AbortSignal,
-    isCurrent: () => boolean,
-    method?: "oauth" | "api_key",
-  ): Promise<void>;
+  login(adapter: AccountProviderAdapter, name: string, signal: AbortSignal, isCurrent: () => boolean): Promise<void>;
   switch(adapter: AccountProviderAdapter, name: string, signal: AbortSignal, isCurrent: () => boolean): Promise<void>;
   remove(adapter: AccountProviderAdapter, name: string, signal: AbortSignal, isCurrent: () => boolean): Promise<void>;
 };
@@ -256,7 +249,6 @@ export async function showAccountsMenu(
       ...mainOptions(snapshot, currentState, currentIsPool, hasAnyStoredAccount, selectionError !== undefined).filter(
         (option) => !fromEnvironment || option === LOGIN_ACTION || option === REMOVE_ACTION,
       ),
-      ...([...states.values()].some((provider) => provider.adapter.supportsApiKey) ? [API_KEY_ACTION] : []),
       ...(hasSessionDefaultProvider ? [DEFAULT_ACTION] : []),
     ];
     const choice = await select(
@@ -268,19 +260,14 @@ export async function showAccountsMenu(
       if (await setDefault()) return;
     } else if (choice === REMOVE_ACTION) {
       if (await removeAccount()) return;
-    } else if (choice === LOGIN_ACTION || choice === API_KEY_ACTION) {
-      const method = choice === API_KEY_ACTION ? "api_key" : "oauth";
-      const provider = await selectProvider(
-        "Select provider",
-        sortedProviderStates(states).filter((provider) => method === "oauth" || provider.adapter.supportsApiKey),
-      );
+    } else if (choice === LOGIN_ACTION) {
+      const provider = await selectProvider("Select provider", sortedProviderStates(states));
       if (!isCurrent()) return;
       if (!provider) continue;
       const name = await ctx.ui.input(`Name this ${provider.adapter.displayName} account:`, "work", {
         signal: owner.signal,
       });
-      if (name !== undefined && isCurrent())
-        await handlers.login(provider.adapter, name, owner.signal, isCurrent, method);
+      if (name !== undefined && isCurrent()) await handlers.login(provider.adapter, name, owner.signal, isCurrent);
       return;
     } else if (currentIsPool && pool && choice === `Switch ${pool.displayName} account`) {
       if (await switchOpenAIPoolAccount()) return;

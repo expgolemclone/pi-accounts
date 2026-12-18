@@ -21,7 +21,6 @@ function deviceIdRecordingProvider(seen: Array<string | undefined>): AccountProv
     id: "openai",
     displayName: "OpenAI",
     requiresApiKeyBridge: false,
-    supportsApiKey: true,
     runtimeAuthMode: "api-key",
     oauth: {
       login: async (_interaction, options) => {

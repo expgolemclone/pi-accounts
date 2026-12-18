@@ -195,7 +195,7 @@ export class OpenAIRequests {
         }
         const account = ready.selection.account;
         const credential = ready.credential;
-        if (account !== null && credential?.type === "oauth") {
+        if (account !== null && credential) {
           const round = session.sweep;
           const retryToken = round === undefined ? await this.recovery.retryToken(ready.selection, signal) : undefined;
           signal.throwIfAborted();
@@ -210,9 +210,7 @@ export class OpenAIRequests {
             retryToken,
             round,
           );
-          return tracked
-            ? tracked(dispatch)(ready.targetModel, context, next)
-            : dispatch(ready.targetModel, context, next);
+          return tracked(dispatch)(ready.targetModel, context, next);
         }
         return dispatch(ready.targetModel, context, next);
       });

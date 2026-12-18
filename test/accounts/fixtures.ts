@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { type CustomEntry, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { AccountStore, StoredOAuthCredential } from "../../src/accounts.js";
+import type { AccountStore, StoredCredential } from "../../src/accounts.js";
 import type { AccountProviderAdapter } from "../../src/oauth.js";
 import { OAUTH_CREDENTIAL_SOURCE_CHANNEL } from "../../src/oauth-credential-source.js";
 import type { RuntimeAuthCoordinator } from "../../src/runtime-auth.js";
 import { ACCOUNT_SELECTION_ENTRY_TYPE } from "../../src/session-selection.js";
 import { createMockContext as createBaseMockContext, type createMockPi } from "../support.js";
 
-export const credential = (suffix: string, extra: Record<string, unknown> = {}): StoredOAuthCredential => ({
+export const credential = (suffix: string, extra: Record<string, unknown> = {}): StoredCredential => ({
   type: "oauth",
   access: `access-${suffix}`,
   refresh: `refresh-${suffix}`,
@@ -189,12 +189,12 @@ export function collectCredentialOffers(
   mock: ReturnType<typeof createMockPi>,
   session: object,
   provider: string,
-): StoredOAuthCredential[] {
-  const offers: StoredOAuthCredential[] = [];
+): StoredCredential[] {
+  const offers: StoredCredential[] = [];
   mock.eventBus.emit(OAUTH_CREDENTIAL_SOURCE_CHANNEL, {
     session,
     provider,
-    offer(candidate: StoredOAuthCredential) {
+    offer(candidate: StoredCredential) {
       offers.push(candidate);
     },
   });

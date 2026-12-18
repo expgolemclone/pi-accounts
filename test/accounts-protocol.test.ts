@@ -20,14 +20,13 @@ isolateAccountEnvironment();
 beforeAll(() => initTheme("dark", false));
 const access = "fixture-access-secret";
 const refresh = "fixture-refresh-secret";
-const key = "fixture-api-secret";
+const betaAccess = "fixture-beta-secret";
 const credential = { type: "oauth" as const, access, refresh, expires: Date.now() + 3_600_000 };
 type Reply = { status: string; providerId: string; accountName?: string | null; code?: string; message?: string };
 const provider: AccountProviderAdapter = {
   id: "openai",
   displayName: "OpenAI",
   requiresApiKeyBridge: false,
-  supportsApiKey: true,
   runtimeAuthMode: "api-key",
   oauth: {
     login: async () => credential,
@@ -40,7 +39,7 @@ async function fixture(adapter = provider, backend: AccountStorageBackend = new 
   const store = new AccountStore(backend);
   await store.updateProvider("openai", () => ({
     active: "beta",
-    accounts: { alpha: credential, beta: { type: "api_key", key } },
+    accounts: { alpha: credential, beta: { ...credential, access: betaAccess } },
   }));
   accountsExtension(mock.pi, { store, providers: [adapter] });
   async function session(model?: object) {
@@ -83,7 +82,7 @@ async function activate(
 }
 function safe(value: unknown) {
   const text = JSON.stringify(value);
-  for (const secret of [access, refresh, key]) assert.ok(!text.includes(secret));
+  for (const secret of [access, refresh, betaAccess]) assert.ok(!text.includes(secret));
 }
 
 test("session_start preserves the owner initialized by an earlier model_select", async () => {
@@ -112,13 +111,13 @@ test("session_start preserves the owner initialized by an earlier model_select",
       "session_start must not dispose active pre-start auth",
     );
     await mock.events.get("before_agent_start")?.[0]?.({}, ctx);
-    assert.equal(await registry.getApiKeyForProvider("openai"), key);
+    assert.equal(await registry.getApiKeyForProvider("openai"), betaAccess);
   } finally {
     await mock.events.get("session_shutdown")?.[0]?.({}, ctx);
   }
 });
 
-test("topology inventories both credential kinds and default without secrets", async () => {
+test("topology inventories accounts and default without secrets", async () => {
   const { mock } = await fixture();
   const result = await new Promise<unknown>((resolve) => {
     mock.rawPi.events.emit("accounts:topology:v1", { reply: resolve });
@@ -130,7 +129,7 @@ test("topology inventories both credential kinds and default without secrets", a
         displayName: "OpenAI",
         accounts: [
           { name: "alpha", kind: "oauth" },
-          { name: "beta", kind: "api-key" },
+          { name: "beta", kind: "oauth" },
         ],
         defaultAccount: "beta",
       },
@@ -151,11 +150,11 @@ for (const account of ["alpha", "beta"] as const) {
         .some((entry) => entry.type === "custom" && entry.customType === "pi-accounts-selection"),
       false,
     );
-    assert.equal(await current.registry.getApiKeyForProvider("openai"), account === "alpha" ? access : key);
+    assert.equal(await current.registry.getApiKeyForProvider("openai"), account === "alpha" ? access : betaAccess);
     safe(result);
     const restored = await activate(mock, current.manager, null);
     assert.deepEqual(restored, { status: "inactive", providerId: "openai", accountName: null });
-    assert.notEqual(await current.registry.getApiKeyForProvider("openai"), account === "alpha" ? access : key);
+    assert.notEqual(await current.registry.getApiKeyForProvider("openai"), account === "alpha" ? access : betaAccess);
   });
 }
 test("shared OpenAI activation does not depend on session persistence", async () => {
@@ -259,8 +258,8 @@ test("two real ModelRuntimes reconcile to the last committed shared OpenAI selec
   assert.equal(final, "beta");
   await mock.events.get("before_agent_start")?.[0]?.({}, a.ctx);
   await mock.events.get("before_agent_start")?.[0]?.({}, b.ctx);
-  assert.equal(await a.registry.getApiKeyForProvider("openai"), key);
-  assert.equal(await b.registry.getApiKeyForProvider("openai"), key);
+  assert.equal(await a.registry.getApiKeyForProvider("openai"), betaAccess);
+  assert.equal(await b.registry.getApiKeyForProvider("openai"), betaAccess);
 });
 test("typed errors do not publish raw provider exceptions", async () => {
   const { mock, store, session } = await fixture({
@@ -294,11 +293,11 @@ test("pre-aborted request cannot change selection or runtime auth", async () => 
   await activate(mock, current.manager, "beta");
   const before = current.manager.getEntries().length;
   const controller = new AbortController();
-  controller.abort(new Error(key));
+  controller.abort(new Error(betaAccess));
   const result = await activate(mock, current.manager, "alpha", { signal: controller.signal });
   assert.equal(result.code, "cancelled");
   assert.equal(current.manager.getEntries().length, before);
-  assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
+  assert.equal(await current.registry.getApiKeyForProvider("openai"), betaAccess);
   safe(result);
 });
 test("effective configured auth conflict is typed and fail-closed", async () => {
@@ -321,7 +320,6 @@ for (const scope of ["first", "later", "header-alias"] as const) {
       ...provider,
       id: "kimi-coding",
       displayName: "Kimi",
-      supportsApiKey: false,
       runtimeAuthMode: "authorization-header",
       oauth: { ...provider.oauth, toAuth: async (value) => ({ headers: { Authorization: `Bearer ${value.access}` } }) },
     };
@@ -339,8 +337,8 @@ for (const scope of ["first", "later", "header-alias"] as const) {
     assert.ok(target);
     const headers: Record<string, string> =
       scope === "header-alias"
-        ? { Authorization: `Bearer ${access}`, authorization: `Bearer ${key}` }
-        : { Authorization: `Bearer ${key}` };
+        ? { Authorization: `Bearer ${access}`, authorization: `Bearer ${betaAccess}` }
+        : { Authorization: `Bearer ${betaAccess}` };
     registry.registerProvider("kimi-coding", {
       models: models.map((model) => (model.id === target.id ? { ...model, headers } : model)),
     });
@@ -411,6 +409,7 @@ test("stale conversion cannot overwrite a newer selection", async () => {
     oauth: {
       ...provider.oauth,
       toAuth: async (value) => {
+        if (value.access !== access) return { apiKey: value.access };
         entered();
         await gate;
         return { apiKey: value.access };
@@ -425,7 +424,7 @@ test("stale conversion cannot overwrite a newer selection", async () => {
   const old = await stale;
   assert.equal(old.code, "activation_superseded");
   assert.equal(latest.status, "active");
-  assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
+  assert.equal(await current.registry.getApiKeyForProvider("openai"), betaAccess);
 });
 test("file-backed topology and activation wait for an in-process credential update", async () => {
   const directory = mkdtempSync(join(tmpdir(), "pi-accounts-protocol-"));
@@ -443,7 +442,7 @@ test("file-backed topology and activation wait for an in-process credential upda
     const update = store.updateProviderAsync("openai", async (state) => {
       entered();
       await gate;
-      return { ...state, accounts: { ...state.accounts, gamma: { type: "api_key", key: "synthetic-key" } } };
+      return { ...state, accounts: { ...state.accounts, gamma: { ...credential, access: "synthetic-gamma" } } };
     });
     await started;
     try {
@@ -456,8 +455,8 @@ test("file-backed topology and activation wait for an in-process credential upda
       const inventory = await topology;
       assert.deepEqual((inventory as { providers: { accounts: { name: string }[] }[] }).providers[0]?.accounts, [
         { name: "alpha", kind: "oauth" },
-        { name: "beta", kind: "api-key" },
-        { name: "gamma", kind: "api-key" },
+        { name: "beta", kind: "oauth" },
+        { name: "gamma", kind: "oauth" },
       ]);
       assert.deepEqual(await activation, { status: "active", providerId: "openai", accountName: "alpha" });
       assert.equal(await current.registry.getApiKeyForProvider("openai"), access);
@@ -490,7 +489,7 @@ test("a newer request wins while the older inventory read is queued", async () =
     release();
     assert.equal((await old).code, "activation_superseded");
     assert.equal((await latest).status, "active");
-    assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
+    assert.equal(await current.registry.getApiKeyForProvider("openai"), betaAccess);
     const selections = current.manager
       .getEntries()
       .filter((entry) => entry.type === "custom" && entry.customType === "pi-accounts-selection");
@@ -528,7 +527,7 @@ test("cancellation during inventory read does not publish a selection", async ()
     controller.abort();
     assert.equal((await pending).code, "cancelled");
     assert.equal(current.manager.getEntries().length, before);
-    assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
+    assert.equal(await current.registry.getApiKeyForProvider("openai"), betaAccess);
   } finally {
     release();
     await update;
@@ -566,7 +565,7 @@ test("cancellation while shared selection publication is queued cannot change th
     release();
     assert.equal((await pending).code, "cancelled");
     assert.deepEqual((await store.readAsync()).sharedSelection, before);
-    assert.equal(await current.registry.getApiKeyForProvider("openai"), key);
+    assert.equal(await current.registry.getApiKeyForProvider("openai"), betaAccess);
   } finally {
     release();
     await pending;
@@ -618,6 +617,7 @@ test("routine model sync of the same selection completes the activation barrier"
     oauth: {
       ...provider.oauth,
       toAuth: async (value) => {
+        if (value.access !== access) return { apiKey: value.access };
         if (++conversions === 1) {
           entered();
           await gate;
@@ -654,6 +654,7 @@ for (const event of ["model_select", "before_agent_start"] as const) {
       oauth: {
         ...provider.oauth,
         toAuth: async (value) => {
+          if (value.access !== access) return { apiKey: value.access };
           if (++conversions === 1) {
             enteredFirst();
             await firstGate;
@@ -734,7 +735,8 @@ test("shutdown during conversion cannot publish late success", async () => {
     ...provider,
     oauth: {
       ...provider.oauth,
-      toAuth: async () => {
+      toAuth: async (value) => {
+        if (value.access !== access) return { apiKey: value.access };
         entered();
         await gate;
         return { apiKey: access };
@@ -762,7 +764,8 @@ test("cancellation during conversion stays fail-closed and returns no secret rea
     ...provider,
     oauth: {
       ...provider.oauth,
-      toAuth: async () => {
+      toAuth: async (value) => {
+        if (value.access !== access) return { apiKey: value.access };
         entered();
         await gate;
         return { apiKey: access };
@@ -785,7 +788,7 @@ test("unexpected sync exception returns only activation_failed", async () => {
   const { mock, session } = await fixture();
   const current = await session();
   current.registry.getAll = () => {
-    throw new Error(`unexpected ${key}`);
+    throw new Error(`unexpected ${betaAccess}`);
   };
   const result = await activate(mock, current.manager, "alpha");
   assert.equal(result.code, "activation_failed");
@@ -804,7 +807,7 @@ test("installed protocol parsers ignore malformed envelopes and hostile getters"
     { session: {}, provider: "openai", account: "alpha", signal: {}, reply },
     {
       get session() {
-        throw new Error(key);
+        throw new Error(betaAccess);
       },
       reply,
     },

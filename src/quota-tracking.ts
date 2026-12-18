@@ -64,8 +64,7 @@ export class QuotaTracker {
     isOperationCurrent: () => boolean,
     retryToken?: string,
     round?: string,
-  ): StreamWrapper | undefined {
-    if (credential.type !== "oauth") return undefined;
+  ): StreamWrapper {
     const access = credential.access;
     const generation = credentialGeneration(credential);
     if (!generation) throw new Error("OpenAI account generation is missing.");

@@ -7,6 +7,7 @@ import accountsExtension from "../src/accounts.js";
 import type { AccountActivationResult } from "../src/accounts-protocol.js";
 import type { AccountProviderAdapter } from "../src/oauth.js";
 import { OpenAISelection } from "../src/shared-selection.js";
+import { credential } from "./accounts/fixtures.js";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 import { createMockContext, createMockPi } from "./support.js";
 
@@ -18,15 +19,12 @@ for (const providerId of ["anthropic", "openai"] as const) {
       const store = new AccountStore(new InMemoryAccountStorageBackend());
       await store.updateProvider(providerId, () => ({
         active: "initial",
-        accounts: Object.fromEntries(
-          ["initial", "older", "newer"].map((name) => [name, { type: "api_key", key: `synthetic-${name}` }]),
-        ),
+        accounts: Object.fromEntries(["initial", "older", "newer"].map((name) => [name, credential(name)])),
       }));
       const provider: AccountProviderAdapter = {
         id: providerId,
         displayName: "Fixture",
         requiresApiKeyBridge: false,
-        supportsApiKey: true,
         runtimeAuthMode: "api-key",
         oauth: {
           login: async () => {
@@ -96,14 +94,14 @@ for (const providerId of ["anthropic", "openai"] as const) {
         await started;
         if (olderPath === "menu") assert.equal((await protocol("newer")).status, "active");
         else await menu("newer");
-        assert.equal(await registry.getApiKeyForProvider(providerId), "synthetic-newer");
+        assert.equal(await registry.getApiKeyForProvider(providerId), "access-newer");
         release();
         const previous = await older;
         if (olderPath === "protocol") {
           assert.equal((previous as AccountActivationResult).status, "error");
           assert.equal((previous as { code: string }).code, "activation_superseded");
         }
-        assert.equal(await registry.getApiKeyForProvider(providerId), "synthetic-newer");
+        assert.equal(await registry.getApiKeyForProvider(providerId), "access-newer");
         if (providerId === "openai") assert.equal((await new OpenAISelection(store).ensure()).account, "newer");
         else {
           const entry = manager

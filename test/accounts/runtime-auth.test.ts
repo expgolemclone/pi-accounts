@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import { InMemoryCredentialStore, type ModelAuth } from "@earendil-works/pi-ai";
 import { initTheme, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { beforeAll, test } from "vitest";
-import accountsExtension, {
-  AccountStore,
-  FAIL_CLOSED_API_KEY,
-  type StoredOAuthCredential,
-} from "../../src/accounts.js";
+import accountsExtension, { AccountStore, FAIL_CLOSED_API_KEY, type StoredCredential } from "../../src/accounts.js";
 import { createBuiltinProviderAdapters } from "../../src/oauth.js";
 import { RuntimeAuthCoordinator } from "../../src/runtime-auth.js";
 import { InMemoryAccountStorageBackend } from "../../src/storage.js";
@@ -52,11 +48,11 @@ test("xAI named OAuth applies its access token and restores default auth", async
   });
   coordinator.publishCredentialOffer(ctx, active, "work:access-xai");
   assert.equal(keys.get("xai"), "access-xai");
-  const offers: StoredOAuthCredential[] = [];
+  const offers: StoredCredential[] = [];
   coordinator.offerCredential({
     session: sessionManager,
     provider: "xai",
-    offer: (candidate: StoredOAuthCredential) => offers.push(candidate),
+    offer: (candidate: StoredCredential) => offers.push(candidate),
   });
   assert.equal(offers[0]?.access, "access-xai");
 
@@ -96,11 +92,11 @@ test("OpenRouter named OAuth applies its access token and restores default auth"
     accountName: "work",
   });
   coordinator.publishCredentialOffer(ctx, active, "work:access-openrouter");
-  const offers: StoredOAuthCredential[] = [];
+  const offers: StoredCredential[] = [];
   coordinator.offerCredential({
     session: sessionManager,
     provider: "openrouter",
-    offer: (candidate: StoredOAuthCredential) => offers.push(candidate),
+    offer: (candidate: StoredCredential) => offers.push(candidate),
   });
   assert.equal(offers[0]?.refresh, "");
   assert.equal(keys.get("openrouter"), "access-openrouter");

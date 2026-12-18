@@ -3,7 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export const ACCOUNTS_TOPOLOGY_CHANNEL = "accounts:topology:v1";
 export const ACCOUNTS_ACTIVATION_CHANNEL = "accounts:activation:v1";
 
-export type AccountTopologyEntry = { name: string; kind: "oauth" | "api-key" };
+export type AccountTopologyEntry = { name: string; kind: "oauth" };
 export type ProviderAccountTopology = {
   providerId: string;
   displayName: string;

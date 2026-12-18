@@ -87,17 +87,13 @@ function driveCommand(store: AccountStore) {
     await command.handler(args, ui.ctx);
     assert.equal(ui.selectCalls.length, args === "drive" ? 1 : 0);
     assert.equal(ui.confirmCalls.length, 0);
-    assert.doesNotMatch(
-      JSON.stringify([ui.notifications, ui.selectCalls]),
-      /private-api-key|access-|refresh-|client-secret/,
-    );
+    assert.doesNotMatch(JSON.stringify([ui.notifications, ui.selectCalls]), /access-|refresh-|client-secret/);
     return ui.notifications.at(-1);
   };
 }
 
 test("one-step Drive transfers share only OpenAI OAuth fields and preserve local accounts and selections", async () => {
   const store = new AccountStore();
-  const api = { type: "api_key" as const, key: "private-api-key" };
   const selection = { provider: "openai", account: "personal", revision: "source" };
   await store.write({
     version: 1,
@@ -111,7 +107,6 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
             scopes: ["resource.invoke"],
             other: "must-not-share",
           }),
-          api,
         },
       },
       "openai-codex": { accounts: { legacy: credential("codex", { accountId: "codex-account-id" }) } },
@@ -128,10 +123,9 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
     const login = JSON.parse(json);
     assert.equal(login.id, id);
     assert.equal(login.credential.refresh, login.provider === "openai" ? "refresh-openai" : "refresh-codex");
-    assert.doesNotMatch(json, /private-api-key|must-not-share|piAccountsGeneration|sharedSelection|unrelated/);
+    assert.doesNotMatch(json, /must-not-share|piAccountsGeneration|sharedSelection|unrelated/);
   }
   assert.deepEqual(store.read().sharedSelection, selection);
-  assert.deepEqual({ ...store.read().providers.openai.accounts.api }, api);
   assert.equal(store.read().providers.openai.accounts.personal.refresh, "");
   assert.equal(store.read().providers.anthropic.accounts.other.refresh, "refresh-unrelated");
   await run("drive upload");
@@ -139,10 +133,11 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
 
   vi.stubEnv("PI_CODING_AGENT_DIR", mkdtempSync(join(root, "other-")));
   const target = new AccountStore();
+  const local = credential("local");
   await target.write({
     version: 1,
     sharedSelection: { account: null, revision: "other-pc" },
-    providers: { openai: { accounts: { personal: api } } },
+    providers: { openai: { accounts: { personal: local } } },
   });
   const remote = await sharedLogins(signal);
   assert.equal(remote.find((login) => login.provider === "openai")?.credential.clientId, "client-secret");
@@ -152,7 +147,7 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
   await other("drive", DOWNLOAD);
   const data = target.read();
   assert.deepEqual(data.sharedSelection, { account: null, revision: "other-pc" });
-  assert.deepEqual({ ...data.providers.openai.accounts.personal }, api);
+  assert.deepEqual({ ...data.providers.openai.accounts.personal }, local);
   const linked = data.providers["openai-codex"].accounts.legacy;
   assert.equal(linked.accountId, "codex-account-id");
   assert.equal(linked.refresh, "");
@@ -168,7 +163,7 @@ test("one-step Drive transfers share only OpenAI OAuth fields and preserve local
   assert.match(resultDelete?.message ?? "", /Deleted 2.*Restored 1/);
   assert.deepEqual([...media.keys()], ["unpublished"]);
   assert.equal(claims.size, 0);
-  assert.deepEqual({ ...target.read().providers.openai.accounts.personal }, api);
+  assert.deepEqual({ ...target.read().providers.openai.accounts.personal }, local);
   assert.equal(target.read().providers["openai-codex"].accounts.legacy.refresh, "refresh-codex");
   assert.deepEqual(target.read().sharedSelection, data.sharedSelection);
 });

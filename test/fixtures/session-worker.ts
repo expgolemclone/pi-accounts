@@ -78,7 +78,6 @@ process.once("message", async (directory: string) => {
                 id: "openai",
                 displayName: "OpenAI",
                 requiresApiKeyBridge: false,
-                supportsApiKey: true,
                 runtimeAuthMode: "api-key",
                 oauth: {
                   login: async () => {

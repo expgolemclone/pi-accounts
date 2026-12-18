@@ -5,7 +5,7 @@ import {
   credentialGeneration,
   defineOwn,
   getOwnCredential,
-  type StoredOAuthCredential,
+  type StoredCredential,
 } from "../account-store.js";
 import {
   getPoolCredential,
@@ -16,12 +16,10 @@ import {
 import { DriveError, fileId, driveFiles as files } from "./files.js";
 import { cachedCredential, claimCurrent, readLogin, type SharedLogin, stringifyLogin, transferable } from "./login.js";
 
-export type LocalLogin = OpenAIPoolCandidate & { credential: StoredOAuthCredential };
+export type LocalLogin = OpenAIPoolCandidate & { credential: StoredCredential };
 
 export async function localLogins(store: AccountStore, signal: AbortSignal): Promise<LocalLogin[]> {
-  return listOpenAIPoolAccounts(await store.readAsync(signal)).filter(
-    (login): login is LocalLogin => login.credential.type === "oauth",
-  );
+  return listOpenAIPoolAccounts(await store.readAsync(signal));
 }
 
 // Each operation starts gws. Wait for the whole batch before cleaning up any claims.
@@ -176,7 +174,7 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
       committed = await store.updateAsync(async (data) => {
         for (const local of linked) {
           const login = selected.get(fileId(local.credential.piAccountsDrive));
-          if (!login || local.credential.type !== "oauth" || poolCandidateKey(local) !== poolCandidateKey(login))
+          if (!login || poolCandidateKey(local) !== poolCandidateKey(login))
             throw new DriveError("Google Drive login mismatch.");
           if (getPoolCredential(data, login)?.piAccountsDrive !== login.id)
             throw new DriveError("Local login changed. No logins deleted. Retry on this PC.");
