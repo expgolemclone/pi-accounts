@@ -11,17 +11,13 @@ const ACCOUNT_FILE = "pi-accounts.json";
 const STAGED_FILE = "pi-accounts-staging.json";
 const MIME = "application/json";
 
-export class DriveError extends Error {}
-
-export interface DriveFiles {
-  list(staged?: boolean): Promise<string[]>;
-  allocate(count: number): Promise<string[]>;
-  read(id: string): Promise<string>;
-  stage(id: string, json: string): Promise<void>;
-  publish(id: string): Promise<void>;
-  claim(id: string): Promise<boolean>;
-  replace(id: string, json: string): Promise<void>;
-  remove(id: string): Promise<void>;
+export class DriveError extends Error {
+  constructor(
+    message: string,
+    readonly reason?: "notFound" | "invalid" | "fileIdInUse",
+  ) {
+    super(message);
+  }
 }
 
 export function fileId(value: unknown): string {
@@ -43,8 +39,15 @@ function driveFailure(error: unknown): { code?: number; reason?: string } | unde
 async function request(
   method: string,
   params: Record<string, unknown>,
-  options: { metadata?: Record<string, unknown>; upload?: string; download?: boolean; claim?: boolean } = {},
-): Promise<{ ids?: string[]; files?: { id: string }[]; nextPageToken?: string; media?: string; conflict?: boolean }> {
+  options: { metadata?: Record<string, unknown>; upload?: string; download?: boolean } = {},
+): Promise<{
+  ids?: string[];
+  files?: { id: string }[];
+  nextPageToken?: string;
+  name?: string;
+  media?: string;
+  appProperties?: Record<string, string>;
+}> {
   const directory = await mkdtemp(join(tmpdir(), "pi-accounts-gws-"));
   try {
     protectPrivatePathSync(directory, { directory: true });
@@ -64,14 +67,17 @@ async function request(
     return result;
   } catch (error) {
     const { code, reason } = driveFailure(error) ?? {};
-    if (code === 409 && options.claim) return { conflict: true };
     if (reason === "accessNotConfigured" || reason === "SERVICE_DISABLED") {
       throw new DriveError("Enable the Google Drive API for the Google Cloud project used by gws.");
     }
     if (code === 401 || reason === "insufficientPermissions" || reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
       throw new DriveError("Authorize gws for Google Drive app data (drive.appdata) on this PC.");
     }
-    if (code === 404) throw new DriveError("Google Drive file not found. Check the Google account and OAuth app.");
+    if (code === 404)
+      throw new DriveError(
+        "Google Drive file not found. Check the Google account and OAuth app.",
+        reason === "notFound" ? reason : undefined,
+      );
     if (
       error instanceof Error &&
       "code" in error &&
@@ -82,13 +88,17 @@ async function request(
       throw new DriveError("Google Workspace CLI (gws) is required on this PC.");
     }
     // Do not propagate process arguments, diagnostics, or an unexpected response body into Pi.
+    if (typeof code === "number" && code >= 400 && code < 600) {
+      const known = (code === 400 && reason === "invalid") || (code === 409 && reason === "fileIdInUse");
+      throw new DriveError(`Google Drive ${method} failed: HTTP ${code}.`, known ? reason : undefined);
+    }
     throw new DriveError(`Google Drive ${method} failed. Check gws and the connection.`);
   } finally {
     await rm(directory, { force: true, recursive: true });
   }
 }
 
-export const driveFiles: DriveFiles = {
+export const driveFiles = {
   async list(staged = false) {
     const ids: string[] = [];
     let pageToken: string | undefined;
@@ -106,17 +116,17 @@ export const driveFiles: DriveFiles = {
     } while (pageToken);
     return ids;
   },
-  async allocate(count) {
+  async allocate(count: number) {
     const { ids } = await request("generateIds", { count, space: SPACE });
     if (ids?.length !== count || new Set(ids).size !== count) throw new DriveError("Cannot allocate Google Drive IDs.");
     return ids.map(fileId);
   },
-  async read(id) {
+  async read(id: string) {
     const { media } = await request("get", { fileId: fileId(id), alt: "media" }, { download: true });
     if (!media) throw new DriveError("Missing Google Drive data.");
     return media;
   },
-  async stage(id, json) {
+  async stage(id: string, json: string) {
     await request(
       "create",
       { fields: "id" },
@@ -131,24 +141,54 @@ export const driveFiles: DriveFiles = {
       },
     );
   },
-  async publish(id) {
+  async publish(id: string) {
     await request("update", { fileId: fileId(id), fields: "id" }, { metadata: { name: ACCOUNT_FILE } });
   },
-  async claim(id) {
-    const result = await request(
-      "create",
-      { fields: "id" },
+  async retireClaim(id: string, login: string) {
+    // Permanently consume the old generated ID so a PC running the file-lock protocol
+    // cannot redeem this grant. Recognize our marker on retry after a lost response.
+    const name = `pi-accounts-retired-${fileId(login)}`;
+    try {
+      await request("create", { fields: "id" }, { metadata: { id: fileId(id), name, parents: [SPACE] } });
+    } catch (error) {
+      if (!(error instanceof DriveError) || (error.reason !== "invalid" && error.reason !== "fileIdInUse")) throw error;
+      // Only 400 invalid followed by 404 notFound means a spent ID. An existing
+      // lock belongs to an older PC unless it is our own retirement marker.
+      try {
+        const marker = await request("get", { fileId: id, fields: "name" });
+        if (marker.name !== name) return false;
+      } catch (check) {
+        if (check instanceof DriveError && check.reason === "notFound") return error.reason === "invalid";
+        throw check;
+      }
+    }
+    await request("delete", { fileId: id });
+    return true;
+  },
+  async removeOldClaim(id: string) {
+    const { name } = await request("get", { fileId: fileId(id), fields: "name" });
+    if (name === "pi-accounts-refresh") await request("delete", { fileId: id });
+  },
+  async setClaim(id: string, owner: string, revision: string | null) {
+    const { appProperties } = await request(
+      "update",
+      { fileId: fileId(id), fields: "id,appProperties" },
+      { metadata: { appProperties: { [fileId(owner)]: revision } } },
+    );
+    return appProperties ?? {};
+  },
+  async replace(id: string, json: string, owner: string) {
+    // Commit the new grant and release only this writer in the same Drive update.
+    await request(
+      "update",
+      { fileId: fileId(id), fields: "id" },
       {
-        metadata: { id: fileId(id), name: "pi-accounts-refresh", parents: [SPACE] },
-        claim: true,
+        metadata: { appProperties: { [fileId(owner)]: null } },
+        upload: json,
       },
     );
-    return !result.conflict;
   },
-  async replace(id, json) {
-    await request("update", { fileId: fileId(id), fields: "id" }, { metadata: {}, upload: json });
-  },
-  async remove(id) {
+  async remove(id: string) {
     await request("delete", { fileId: fileId(id) });
   },
 };

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, test, vi } from "vitest";
 import accountsExtension, { AccountStore, InMemoryAccountStorageBackend } from "../src/accounts.js";
 import { linkLogins, localLogins, sharedLogins, shareLogins, stopSharing } from "../src/drive/accounts.js";
 import { DELETE_ALL, DOWNLOAD, UPLOAD } from "../src/drive/actions.js";
-import { type DriveFiles, driveFiles } from "../src/drive/files.js";
+import { driveFiles } from "../src/drive/files.js";
 import { refreshDriveAccount } from "../src/drive/refresh.js";
 import { refreshStoredAccountCredential } from "../src/runtime-auth.js";
 import { createInteractiveAccountContext, credential, fakeProvider, runtimeHarness } from "./accounts/fixtures.js";
@@ -14,53 +14,91 @@ import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 import { assertPrivateFile } from "./private-permissions.js";
 import { createMockContext, createMockPi } from "./support.js";
 
-// Never run the installed gws or touch the user's Drive from a test.
-vi.mock("../src/drive/files.js", async (original) => ({ ...(await original<object>()), driveFiles: {} }));
+// Exercise the actual Drive requests and error handling without ever starting gws.
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<object>()),
+  execFile(
+    command: string,
+    args: string[],
+    { cwd }: { cwd: string },
+    done: (error: unknown, result?: { stdout: string }) => void,
+  ) {
+    try {
+      assert.equal(command, "gws");
+      done(null, { stdout: driveRequest(args, cwd) });
+    } catch (error) {
+      done(error);
+    }
+  },
+}));
 isolateAccountEnvironment();
 const signal = new AbortController().signal;
 const root = getAgentDir();
 const media = new Map<string, string>();
 const published = new Set<string>();
-const claims = new Set<string>();
+const claims = new Map<string, Record<string, string>>();
+const lockFiles = new Map<string, string>();
+const usedIds = new Set<string>();
+let sequence = 0;
+
+function failure(code: number, reason: string): never {
+  throw { stdout: JSON.stringify({ error: { code, reason, message: "refresh-private" } }) };
+}
+
+function driveRequest(args: string[], cwd: string): string {
+  const method = args[2];
+  const params = JSON.parse(args[args.indexOf("--params") + 1]);
+  const meta = args.includes("--json") ? JSON.parse(args[args.indexOf("--json") + 1]) : {};
+  const upload = args.includes("--upload")
+    ? readFileSync(join(cwd, args[args.indexOf("--upload") + 1]), "utf8")
+    : undefined;
+  const id = meta.id ?? params.fileId;
+  switch (method) {
+    case "list": {
+      const ids = params.q.includes("staging") ? [...media.keys()].filter((id) => !published.has(id)) : [...published];
+      return JSON.stringify({ files: ids.map((id) => ({ id })) });
+    }
+    case "generateIds":
+      return JSON.stringify({ ids: Array.from({ length: params.count }, () => `allocated-${++sequence}`) });
+    case "create":
+      if (media.has(id) || lockFiles.has(id)) failure(409, "fileIdInUse");
+      if (usedIds.has(id)) failure(400, "invalid");
+      usedIds.add(id);
+      if (upload === undefined) lockFiles.set(id, meta.name);
+      else media.set(id, upload);
+      return JSON.stringify({ id });
+    case "get":
+      if (!media.has(id) && !lockFiles.has(id)) failure(404, "notFound");
+      return params.alt === "media" ? (media.get(id) ?? "") : JSON.stringify({ id, name: lockFiles.get(id) });
+    case "update": {
+      if (!media.has(id)) failure(404, "notFound");
+      if (meta.name) published.add(id);
+      if (upload !== undefined) media.set(id, upload);
+      const properties = { ...claims.get(id), ...meta.appProperties };
+      for (const key of Object.keys(properties)) if (properties[key] === null) delete properties[key];
+      if (Object.keys(properties).length) claims.set(id, properties);
+      else claims.delete(id);
+      return JSON.stringify({ id, appProperties: properties });
+    }
+    case "delete":
+      media.delete(id);
+      published.delete(id);
+      claims.delete(id);
+      lockFiles.delete(id);
+      return "";
+    default:
+      throw new Error("Unexpected Drive request");
+  }
+}
 
 beforeEach(() => {
   vi.stubEnv("PI_CODING_AGENT_DIR", mkdtempSync(join(root, "source-")));
   media.clear();
   published.clear();
   claims.clear();
-  let sequence = 0;
-  const files: DriveFiles = {
-    list: async (staged) => (staged ? [...media.keys()].filter((id) => !published.has(id)) : [...published]),
-    allocate: async (count) => Array.from({ length: count }, () => `allocated-${++sequence}`),
-    async read(id) {
-      const json = media.get(id);
-      assert.ok(json);
-      return json;
-    },
-    async stage(id, json) {
-      assert.ok(!media.has(id));
-      media.set(id, json);
-    },
-    async publish(id) {
-      assert.ok(media.has(id));
-      published.add(id);
-    },
-    async claim(id) {
-      if (claims.has(id)) return false;
-      claims.add(id);
-      return true;
-    },
-    async replace(id, json) {
-      assert.ok(media.has(id));
-      media.set(id, json);
-    },
-    async remove(id) {
-      media.delete(id);
-      published.delete(id);
-      claims.delete(id);
-    },
-  };
-  Object.assign(driveFiles, files);
+  lockFiles.clear();
+  usedIds.clear();
+  sequence = 0;
 });
 
 afterEach(() => vi.unstubAllEnvs());
@@ -252,9 +290,9 @@ test("Drive replacement refuses ambiguous names, wrong account IDs, busy claims 
   await setLocal("other", "account-2");
   assert.equal((await upload()).conflicts, 1);
   await setLocal("new");
-  claims.add(original.claim);
+  claims.set(original.id, { peer: original.claim });
   assert.equal((await upload()).conflicts, 1);
-  assert.deepEqual([...claims], [original.claim]);
+  assert.deepEqual([...claims], [[original.id, { peer: original.claim }]]);
   claims.clear();
   media.set("duplicate", JSON.stringify({ ...original, id: "duplicate", claim: "duplicate-claim" }));
   published.add("duplicate");
@@ -272,6 +310,28 @@ test("Drive replacement refuses ambiguous names, wrong account IDs, busy claims 
   assert.deepEqual(await sharedLogins(signal), [original]);
 });
 
+test("a missing claim acknowledgement releases only that attempt and leaves the grant untouched", async () => {
+  const { store, id } = await expiredLogin();
+  const [original] = await sharedLogins(signal);
+  claims.set(id, { peer: original.claim });
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("new") } }));
+  const setClaim = driveFiles.setClaim;
+  vi.spyOn(driveFiles, "setClaim").mockImplementationOnce(async (...args) => {
+    await setClaim(...args);
+    throw new Error("lost response");
+  });
+  const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
+  await assert.rejects(upload(), /lost response/);
+  assert.deepEqual(claims.get(id), { peer: original.claim });
+  assert.equal((await upload()).conflicts, 1);
+  assert.deepEqual(await sharedLogins(signal), [original]);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-new");
+  assert.equal(
+    readdirSync(getAgentDir()).some((name) => name.endsWith(".pending")),
+    false,
+  );
+});
+
 test("an interrupted same-ID upload resumes on this PC and never publishes two rotating copies", async () => {
   const { store, id } = await expiredLogin();
   const [original] = await sharedLogins(signal);
@@ -281,8 +341,8 @@ test("an interrupted same-ID upload resumes on this PC and never publishes two r
   for (const lostAck of [false, true]) {
     const name = lostAck ? "committed" : "offline";
     await store.updateProvider("openai", () => ({ accounts: { work: credential(name) } }));
-    writes.mockImplementationOnce(async (remote, json) => {
-      if (lostAck) await replace(remote, json);
+    writes.mockImplementationOnce(async (remote, json, owner) => {
+      if (lostAck) await replace(remote, json, owner);
       throw new Error("network: refresh-private");
     });
     const failure = await run("drive upload");
@@ -293,7 +353,7 @@ test("an interrupted same-ID upload resumes on this PC and never publishes two r
     const pending = join(getAgentDir(), `pi-accounts-drive-${id}.pending`);
     assertPrivateFile(pending);
     assert.equal(JSON.parse(readFileSync(pending, "utf8")).credential.refresh, `refresh-${name}`);
-    assert.equal(claims.size, 1);
+    assert.equal(claims.size, lostAck ? 0 : 1);
     if (!lostAck) {
       assert.deepEqual(await sharedLogins(signal), [original]);
       await run("drive download");
@@ -309,9 +369,10 @@ test("an interrupted same-ID upload resumes on this PC and never publishes two r
   assert.equal(writes.mock.calls.length, 3);
 });
 
-test("a local commit failure releases only the replacement claim, and an identical grant links without a write", async () => {
+test("a failed local commit can retry a spent Drive ID and then link an identical grant without a write", async () => {
   const { store, id } = await expiredLogin();
-  const [original] = await sharedLogins(signal);
+  const original = { ...(await sharedLogins(signal))[0], claim: "legacy-id" };
+  media.set(id, JSON.stringify(original));
   const upload = async () => shareLogins(store, await localLogins(store, signal), signal);
   const next = credential("next", { expires: original.credential.expires });
   await store.updateProvider("openai", () => ({ accounts: { work: next } }));
@@ -328,11 +389,17 @@ test("a local commit failure releases only the replacement claim, and an identic
   );
   const writes = vi.spyOn(driveFiles, "replace");
   await assert.rejects(upload(), /local write failed/);
+  assert.ok(usedIds.has(original.claim));
+  assert.equal(lockFiles.size, 0);
   assert.equal(store.read().providers.openai.accounts.work.refresh, next.refresh);
   assert.equal(claims.size, 0);
   assert.ok(!existsSync(join(getAgentDir(), `pi-accounts-drive-${id}.pending`)));
   assert.deepEqual(await sharedLogins(signal), [original]);
+  // Drive rejects re-creating this ID with 400 even though a direct get returns 404.
   assert.equal((await upload()).updated, 1);
+  assert.deepEqual([...published], [id]);
+  assert.equal(claims.size, 0);
+  assert.equal(lockFiles.size, 0);
   await store.updateProvider("openai", () => ({ accounts: { work: { ...next, custom: true } } }));
   assert.equal((await upload()).unchanged, 1);
   assert.equal(store.read().providers.openai.accounts.work.refresh, "");
@@ -346,10 +413,10 @@ test("a concurrent rotation wins over both a paused upload and a stale download"
   const peer = new AccountStore(new InMemoryAccountStorageBackend());
   await linkLogins(peer, [stale], signal);
   await store.updateProvider("openai", () => ({ accounts: { work: credential("local") } }));
-  const claim = driveFiles.claim;
-  vi.spyOn(driveFiles, "claim").mockImplementationOnce(async (lock) => {
+  const setClaim = driveFiles.setClaim;
+  vi.spyOn(driveFiles, "setClaim").mockImplementationOnce(async (...args) => {
     await refreshDriveAccount(id, "openai", "work", Date.now(), async () => credential("remote"));
-    return claim(lock);
+    return setClaim(...args);
   });
   assert.equal((await shareLogins(store, await localLogins(store, signal), signal)).conflicts, 1);
   assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-local");
@@ -368,8 +435,8 @@ test("a lost upload response cannot roll back another PC's later rotation", asyn
   const fresh = credential("new", { piAccountsDrive: id, expires: 1 });
   await store.updateProvider("openai", () => ({ accounts: { work: fresh } }));
   const replace = driveFiles.replace;
-  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (file, json) => {
-    await replace(file, json);
+  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (file, json, owner) => {
+    await replace(file, json, owner);
     throw new Error("lost response");
   });
   await assert.rejects(upload(), /Retry here/);
@@ -432,6 +499,18 @@ test("a stale upload cannot replace a concurrently updated login and a failed pu
   await assert.rejects(shareLogins(store, old, signal), /changed during upload/);
   assert.equal(media.size, 0);
   assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-new");
+  const run = driveCommand(store);
+  const allocate = vi.spyOn(driveFiles, "allocate").mockResolvedValueOnce([...usedIds]);
+  const result = await run("drive upload");
+  assert.equal(result?.level, "error");
+  assert.match(result.message, /Google Drive create failed: HTTP 400/);
+  media.set("in-use", "another PC's staged upload");
+  allocate.mockResolvedValueOnce(["in-use"]);
+  assert.match((await run("drive upload"))?.message ?? "", /create failed: HTTP 409/);
+  assert.equal(media.get("in-use"), "another PC's staged upload");
+  media.delete("in-use");
+  assert.equal(media.size, 0);
+  assert.equal(store.read().providers.openai.accounts.work.refresh, "refresh-new");
   const stage = driveFiles.stage;
   vi.spyOn(driveFiles, "stage").mockImplementationOnce(async (id, json) => {
     await stage(id, json);
@@ -458,8 +537,11 @@ test("a stale upload cannot replace a concurrently updated login and a failed pu
   assert.equal(media.size, 1);
 });
 
-test("two independent stores race to refresh the same login; only one redeems the refresh token", async () => {
-  const { store } = await expiredLogin();
+test("two independent stores recover a deleted Drive lock; only one redeems the refresh token", async () => {
+  const { store, id } = await expiredLogin();
+  const legacy = { ...(await sharedLogins(signal))[0], claim: "deleted-id" };
+  media.set(id, JSON.stringify(legacy));
+  usedIds.add(legacy.claim);
   const peer = new AccountStore(new InMemoryAccountStorageBackend());
   await linkLogins(peer, await sharedLogins(signal), signal);
   const provider = fakeProvider("openai");
@@ -467,11 +549,12 @@ test("two independent stores race to refresh the same login; only one redeems th
     assert.equal(current.refresh, "refresh-old");
     return credential("rotated");
   });
-  const claim = vi.spyOn(driveFiles, "claim");
+  const claimsBeforeRace = new Set(usedIds);
   const run = (target: AccountStore) =>
     refreshStoredAccountCredential(target, "openai", "work", provider, createMockContext().ctx, Date.now(), signal);
   const results = await Promise.all([run(store), run(peer)]);
-  assert.equal(claim.mock.calls.length, 2);
+  assert.deepEqual(usedIds, claimsBeforeRace);
+  assert.equal(claims.size, 0);
   assert.equal(refresh.mock.calls.length, 1);
   for (const current of results) {
     assert.ok(current && current !== "removed");
@@ -512,8 +595,8 @@ test("a lost response after committing a rotation does not cause a stale upload 
   const { id } = await expiredLogin();
   const refresh = vi.fn(async () => credential("saved"));
   const replace = driveFiles.replace;
-  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (remote, json) => {
-    await replace(remote, json);
+  const writes = vi.spyOn(driveFiles, "replace").mockImplementationOnce(async (remote, json, owner) => {
+    await replace(remote, json, owner);
     throw new Error("missing acknowledgement");
   });
   const run = () => refreshDriveAccount(id, "openai", "work", Date.now(), refresh);
@@ -578,13 +661,17 @@ test("delete all refuses a busy grant, restores all linked grants atomically and
   const busy = remote.find((login) => login.provider === "openai-codex");
   assert.ok(busy);
   const keep = store.readSnapshot();
-  claims.add(busy.claim);
+  busy.claim = "legacy-busy";
+  media.set(busy.id, JSON.stringify(busy));
+  usedIds.add(busy.claim);
+  lockFiles.set(busy.claim, "pi-accounts-refresh");
   const blocked = await run("drive delete all");
   assert.equal(blocked?.level, "error");
   assert.equal(published.size, 2);
   assert.deepEqual(store.readSnapshot(), keep);
-  assert.deepEqual([...claims], [busy.claim]);
-  claims.clear();
+  assert.equal(claims.size, 0);
+  assert.equal(lockFiles.get(busy.claim), "pi-accounts-refresh");
+  lockFiles.delete(busy.claim);
 
   await refreshDriveAccount(id, "openai", "work", Date.now(), async () => credential("new"));
   const remove = driveFiles.remove;
@@ -638,6 +725,10 @@ test("a rejected Drive grant removes only the local link and leaves the share ma
   assert.equal(media.get(id), original);
   assert.ok(published.has(id));
   assert.equal(claims.size, 0);
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("new-grant") } }));
+  assert.equal((await shareLogins(store, await localLogins(store, signal), signal)).updated, 1);
+  assert.equal((await sharedLogins(signal))[0].credential.refresh, "refresh-new-grant");
+  assert.deepEqual([...published], [id]);
 });
 
 test("provider errors do not expose tokens or allow a second client to retry an ambiguous rotation", async () => {
@@ -650,8 +741,9 @@ test("provider errors do not expose tokens or allow a second client to retry an 
     assert.doesNotMatch(String(error), /refresh-old|access-old/);
     return true;
   });
-  const login = (await sharedLogins(signal))[0];
-  assert.equal(await driveFiles.claim(login.claim), false);
+  const second = vi.fn(renew);
+  await assert.rejects(refreshDriveAccount(id, "openai", "work", Date.now(), second), /Sign in again/);
+  assert.equal(second.mock.calls.length, 0);
   const peer = new AccountStore(new InMemoryAccountStorageBackend());
   await peer.updateProvider("openai", () => ({ accounts: { work: credential("old", { access: "different" }) } }));
   const upload = async () => shareLogins(peer, await localLogins(peer, signal), signal);

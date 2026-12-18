@@ -25,8 +25,8 @@ export async function refreshDriveAccount(
   if (current.replacementClaim) throw new DriveError(RELOGIN);
   if (current.credential.expires > expiresBefore) return cachedCredential(id, current.credential);
 
-  const [successor] = await files.allocate(1);
-  if (!(await claimCurrent(current))) {
+  const successor = await claimCurrent(current);
+  if (!successor) {
     for (const wait of [250, 500, 1000, 2000, 3000]) {
       await delay(wait);
       const latest = checked(await readLogin(id));
@@ -42,15 +42,14 @@ export async function refreshDriveAccount(
     const refreshed = await refresh(current.credential);
     if (refreshed === "revoked") {
       // No rotation occurred. Release our claim without altering the shared login.
-      await files.remove(current.claim).catch(() => undefined);
+      await files.setClaim(id, successor, null).catch(() => undefined);
       return refreshed;
     }
     credential = transferable(refreshed);
   } catch {
-    // Never free a possibly consumed token. Advertise a separate claim for re-login only;
-    // a busy refresher has no such claim and cannot be displaced by an upload.
+    // Persist the re-login requirement before releasing the possibly consumed token.
     const blocked = { ...current, replacementClaim: successor };
-    await files.replace(id, stringifyLogin(blocked));
+    await files.replace(id, stringifyLogin(blocked), successor);
     await readLogin(id, blocked);
     throw new DriveError(RELOGIN);
   }

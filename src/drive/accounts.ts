@@ -19,6 +19,7 @@ import {
   cachedCredential,
   claimCurrent,
   matchesCache,
+  newClaim,
   readLogin,
   type SharedLogin,
   stringifyLogin,
@@ -108,7 +109,7 @@ async function linkLocal(
       credentialGeneration(getPoolCredential(store.readSnapshot(), login)) !== linked.piAccountsGeneration
     ) {
       if (saved) discardPending(id);
-      await files.remove(replacement.replacementClaim ?? replacement.previous).catch(() => undefined);
+      await files.setClaim(id, replacement.claim, null).catch(() => undefined);
     }
     throw error;
   }
@@ -164,9 +165,9 @@ async function updateSharedLogin(
     await linkLocal(store, login, id, signal);
     return "unchanged";
   }
-  const [claim] = await files.allocate(1);
   signal.throwIfAborted();
-  if (!(await claimCurrent(remote, remote.replacementClaim))) return "conflicts";
+  const claim = await claimCurrent(remote);
+  if (!claim) return "conflicts";
   const next = { ...remote, credential: grant, previous: remote.claim, claim };
   await linkLocal(store, login, id, signal, next);
   await finishUpload(store, remote);
@@ -184,9 +185,9 @@ export async function shareLogins(
     (login) => login.credential.piAccountsDrive === undefined && !names.has(poolCandidateKey(login)),
   );
   const reserved: string[] = [];
-  for (let remaining = fresh.length; remaining > 0; remaining -= 500) {
+  for (let remaining = fresh.length; remaining > 0; remaining -= 1000) {
     signal.throwIfAborted();
-    reserved.push(...(await files.allocate(Math.min(remaining, 500) * 2)));
+    reserved.push(...(await files.allocate(Math.min(remaining, 1000))));
   }
   let stagedIds: Promise<Set<string>> | undefined;
   const results = await inBatches(selected, async (login): Promise<keyof TransferCounts> => {
@@ -206,14 +207,16 @@ export async function shareLogins(
       await files.publish(id);
       return "added";
     }
-    const [id, claim] = reserved.splice(0, 2);
-    const record = { id, provider, account, credential: transferable(credential), claim };
+    const [id] = reserved.splice(0, 1);
+    const record = { id, provider, account, credential: transferable(credential), claim: newClaim() };
     signal.throwIfAborted();
     try {
       await files.stage(id, stringifyLogin(record));
       await readLogin(id, record);
       await linkLocal(store, login, id, signal);
     } catch (error) {
+      // A rejected ID is not ours to delete, unlike an upload with a lost response.
+      if (error instanceof DriveError && (error.reason === "invalid" || error.reason === "fileIdInUse")) throw error;
       if (getPoolCredential(store.readSnapshot(), login)?.piAccountsDrive !== id) {
         await files.remove(id).catch(() => undefined);
       }
@@ -273,7 +276,7 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
   const snapshot = await store.readAsync(signal);
   const isRestored = (data: AccountsData, login: SharedLogin) =>
     credentialGeneration(getPoolCredential(data, login)) === restoredGeneration(login);
-  const acquired: SharedLogin[] = [];
+  const acquired = new Map<SharedLogin, string>();
   const selected = new Map(logins.map((login) => [login.id, login]));
   let restored = 0;
   let committed: AccountsData;
@@ -285,9 +288,10 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
         await readLogin(login.id, login);
         return;
       }
-      if (login.replacementClaim || !(await claimCurrent(login)))
+      const owner = login.replacementClaim ? undefined : await claimCurrent(login);
+      if (!owner)
         throw new DriveError("Another PC claimed or updated a login. No logins deleted. Finish the update and retry.");
-      acquired.push(login);
+      acquired.set(login, owner);
     });
 
     // Save all linked grants in one atomic write before removing any Drive copy.
@@ -316,8 +320,8 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
   } catch (error) {
     // A lock error can arrive after the store rename. Never enable a second rotation.
     const current = store.readSnapshot();
-    await inBatches(acquired, async (login) => {
-      if (!isRestored(current, login)) await files.remove(login.claim).catch(() => undefined);
+    await inBatches([...acquired], async ([login, owner]) => {
+      if (!isRestored(current, login)) await files.setClaim(login.id, owner, null).catch(() => undefined);
     });
     throw error;
   }
@@ -329,19 +333,16 @@ export async function stopSharing(store: AccountStore, logins: SharedLogin[], si
       await files.remove(login.id);
     } catch {
       uncertain.push(login);
-      if (isRestored(committed, login)) return;
+      const owner = acquired.get(login);
+      if (owner && !isRestored(committed, login)) await files.setClaim(login.id, owner, null).catch(() => undefined);
     }
-    await files.remove(login.claim).catch(() => undefined);
   });
 
   // A missing acknowledgement is not necessarily a failed deletion.
   let deleted = logins.length;
   if (uncertain.length) {
     const remaining = new Set(await files.list());
-    await inBatches(uncertain, async (login) => {
-      if (remaining.has(login.id)) deleted--;
-      else if (isRestored(committed, login)) await files.remove(login.claim).catch(() => undefined);
-    });
+    for (const login of uncertain) if (remaining.has(login.id)) deleted--;
     if (deleted !== logins.length)
       throw new DriveError(
         `Deleted ${deleted} of ${logins.length} from Drive. Restored ${restored} locally. Retry on this PC.`,

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeStoredCredential, parseAccountName, type StoredCredential } from "../account-store.js";
 import { isOpenAIPoolProvider, type OpenAIPoolCandidate } from "../shared-selection.js";
@@ -8,7 +9,7 @@ export type SharedLogin = OpenAIPoolCandidate & {
   credential: StoredCredential;
   claim: string;
   previous?: string;
-  // A failed redemption keeps claim locked. Only a different grant can take this second lock.
+  // A failed redemption permits only a different grant, never a second refresh.
   replacementClaim?: string;
 };
 
@@ -75,16 +76,34 @@ export async function readLogin(id: string, expected?: SharedLogin): Promise<Sha
   return login;
 }
 
-// Drive returns 409 to the losing creator of a pre-generated ID. Re-read after acquiring it:
-// a paused reader can resume after the previous writer has cleaned up an obsolete claim.
-export async function claimCurrent(observed: SharedLogin, claim = observed.claim): Promise<boolean> {
-  if (!(await driveFiles.claim(claim))) return false;
+const CLAIM_PREFIX = "pi-accounts-";
+
+export function isFileClaim(claim: string): boolean {
+  return !claim.startsWith(CLAIM_PREFIX);
+}
+
+export function newClaim(): string {
+  return CLAIM_PREFIX + randomUUID();
+}
+
+// Drive merges individual appProperties in a PATCH. Each contender adds its own key.
+// Only the first PATCH sees no other owner of this revision. A paused contender must
+// also re-read the login in case the previous owner already committed and released it.
+export async function claimCurrent(observed: SharedLogin): Promise<string | undefined> {
+  const { id } = observed;
+  const revision = observed.replacementClaim ?? observed.claim;
+  const owner = newClaim();
   let held = false;
   try {
-    held = isDeepStrictEqual(observed, await readLogin(observed.id));
-    return held;
+    const properties = await driveFiles.setClaim(id, owner, revision);
+    if (properties[owner] !== revision) throw new DriveError("Google Drive did not confirm the login lock.");
+    if (Object.entries(properties).some(([key, value]) => key !== owner && value === revision)) return;
+    if (isFileClaim(revision) && !(await driveFiles.retireClaim(revision, id))) return;
+    if (!isDeepStrictEqual(observed, await readLogin(id))) return;
+    held = true;
+    return owner;
   } finally {
-    if (!held) await driveFiles.remove(claim).catch(() => undefined);
+    if (!held) await driveFiles.setClaim(id, owner, null).catch(() => undefined);
   }
 }
 

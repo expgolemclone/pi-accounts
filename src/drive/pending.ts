@@ -5,7 +5,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { readPrivateFileSync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
 import { samePoolCandidate } from "../shared-selection.js";
 import { DriveError, fileId, driveFiles as files } from "./files.js";
-import { parseLogin, readLogin, type SharedLogin, stringifyLogin } from "./login.js";
+import { isFileClaim, parseLogin, readLogin, type SharedLogin, stringifyLogin } from "./login.js";
 
 function pendingPath(id: string) {
   return join(getAgentDir(), `pi-accounts-drive-${fileId(id)}.pending`);
@@ -38,7 +38,7 @@ export async function finishPending(current: SharedLogin): Promise<SharedLogin> 
   if (current.claim === next.previous) {
     if (current.replacementClaim !== replacementClaim) throw new DriveError("Google Drive claim mismatch.");
     try {
-      await files.replace(next.id, stringifyLogin(next));
+      await files.replace(next.id, stringifyLogin(next), next.claim);
       await readLogin(next.id, next);
     } catch {
       throw new DriveError("The new login is saved on this PC. Retry here to finish the Google Drive update.");
@@ -50,7 +50,8 @@ export async function finishPending(current: SharedLogin): Promise<SharedLogin> 
   // A lost acknowledgement may have been followed by another PC's successful rotation.
   // Its newer grant must win, even if our pending file is still present.
   discardPending(current.id);
-  await files.remove(next.previous).catch(() => undefined);
-  if (replacementClaim) await files.remove(replacementClaim).catch(() => undefined);
+  // A handoff or failed refresh started before the upgrade can still hold file locks.
+  if (isFileClaim(replacementClaim ?? next.claim)) await files.removeOldClaim(next.previous).catch(() => undefined);
+  if (replacementClaim && isFileClaim(next.claim)) await files.removeOldClaim(replacementClaim).catch(() => undefined);
   return current;
 }
