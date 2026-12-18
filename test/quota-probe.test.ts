@@ -12,6 +12,7 @@ import { runProbeProcess as runSourceProbe } from "../src/quota-probe.js";
 
 const model: Model<"openai-responses"> = {
   id: "offline-fixture",
+  headers: { Authorization: "Bearer another-login" },
   name: "Offline fixture",
   provider: "openai",
   api: "openai-responses",

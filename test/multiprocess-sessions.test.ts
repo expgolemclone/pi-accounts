@@ -117,7 +117,7 @@ test("independent Pi sessions wait for one representative, including late failur
   affected[0]?.child.send("release");
   affected[1]?.child.send("release");
   const early = await Promise.all(affected.slice(0, 2).map((actor) => actor.result));
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   for (const result of early) {
     assert.equal(result.kind, "result");
     assert.deepEqual(result.keys, ["a", "b"]);
@@ -128,13 +128,13 @@ test("independent Pi sessions wait for one representative, including late failur
   const late = await affected[2]?.result;
   assert.deepEqual(late?.keys, ["a", "b"]);
   assert.equal(late?.continuations, 1);
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   const idle = actors[3];
   assert.ok(idle);
   idle.child.send("run");
   const adopted = await idle.result;
   assert.deepEqual(adopted.keys, ["b"]);
   assert.equal(adopted.continuations, 0);
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   await Promise.all(actors.map((actor) => actor.closed));
 });

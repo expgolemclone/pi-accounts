@@ -220,7 +220,7 @@ test("exact message-only quota recovers once and sends literal continue through 
   );
   await use(h, async ({ session, manager, selection }) => {
     await session.prompt("original offline request");
-    assert.equal(probes, 1);
+    assert.equal(probes, 2);
     assert.deepEqual(keys, ["Bearer offline-a", "Bearer offline-b"]);
     assert.equal((await selection.ensure()).account, "b");
     const continuations = manager
@@ -244,15 +244,17 @@ test("recovery skips a transient refresh failure but removes a revoked candidate
     .mockRejectedValueOnce(new Error('OpenAI OAuth token request failed (400): {"error":"invalid_grant"}'));
   const h = await fixture(
     async (input, init) => {
-      const name = new Request(input, init).headers.get("authorization")?.replace("Bearer offline-", "") ?? "";
+      const request = new Request(input, init);
+      const name = request.headers.get("authorization")?.replace("Bearer offline-", "") ?? "";
+      if ((await request.text()).includes('"ping"')) {
+        probes.push(name);
+        return completed("pong");
+      }
       requests.push(name);
       if (name === "d") return completed("recovered past expired credential");
       return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
-    async (...args) => {
-      probes.push(args[4].account);
-      return args[4].account === "d" ? "pong" : probeAccount(...args);
-    },
+    probeAccount,
     undefined,
     ["a", "b", "c", "d"],
   );
@@ -265,7 +267,7 @@ test("recovery skips a transient refresh failure but removes a revoked candidate
     });
     await session.prompt("try the account after the expired credential");
     assert.equal(refresh.mock.calls.length, 2);
-    assert.deepEqual(probes, ["b", "c", "d"]);
+    assert.deepEqual(probes.sort(), ["a", "d"]);
     assert.deepEqual(requests, ["a", "d"]);
     assert.equal((await selection.ensure()).account, "d");
     assert.equal(session.getLastAssistantText(), "recovered past expired credential");
@@ -390,7 +392,7 @@ test.each([{ names: ["a", "b"] }, { names: ["a", "b", "c"] }])(
       await session.prompt("seed context");
       session.setAutoCompactionEnabled(true);
       await session.prompt("trigger offline overflow");
-      assert.equal(probes, names.length - 1);
+      assert.equal(probes, names.length * (names.length - 1));
       assert.deepEqual(keys, [
         "Bearer offline-a",
         "Bearer offline-a",
@@ -434,7 +436,7 @@ test("new user work cancels pending verification and cannot inherit an automatic
     await started;
     await session.prompt("unrelated new work", { streamingBehavior: "followUp" });
     await original;
-    assert.equal(probes, 2);
+    assert.equal(probes, 4);
     assert.equal(requests, 2);
     assert.equal((await selection.ensure()).account, "a");
     assert.equal(
@@ -522,7 +524,7 @@ test("an idle nested call can lose a revoked login, recover from quota and never
     });
     assert.equal(result.stopReason, "error");
     assert.deepEqual(keys, ["Bearer offline-b"]);
-    assert.deepEqual(probes, ["c"]);
+    assert.deepEqual(probes, ["b", "c"]);
     assert.equal((await selection.ensure()).account, "c");
     assert.equal(manager.getEntries().filter((entry) => entry.type === "custom_message").length, 0);
   });
@@ -620,7 +622,7 @@ test.each([
     await selection.select({ provider: "openai", account: "a" });
     await session.prompt("manual retry");
     assert.deepEqual(keys, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-a"]);
-    assert.equal(probes, 1);
+    assert.equal(probes, 2);
     assert.equal(session.getLastAssistantText(), "available");
     assert.equal(await readFile(path, "utf8"), raw);
   });
@@ -644,12 +646,12 @@ test("new input retries a stopped recovery immediately without reload or account
   );
   await use(h, async ({ session, selection, manager }) => {
     await session.prompt("first request");
-    assert.equal(probes, 1);
+    assert.equal(probes, 2);
     assert.equal(requests, 1);
     assert.equal((await selection.ensure()).account, "a");
     quota = false;
     await session.prompt("continue");
-    assert.equal(probes, 2);
+    assert.equal(probes, 4);
     assert.equal(requests, 3);
     assert.equal((await selection.ensure()).account, "b");
     assert.equal(session.getLastAssistantText(), "recovered on explicit retry");
@@ -661,6 +663,8 @@ test("new input retries a stopped recovery immediately without reload or account
     );
   });
 });
+
+const threeAccounts = ["a", "b", "c"];
 
 test.each([
   {
@@ -677,7 +681,7 @@ test.each([
     requests: ["a", "b", "c"],
     continues: 2,
   },
-  { name: "limited probe is consumed", available: "c", limitedProbe: "b", requests: ["a", "c"], continues: 1 },
+  { name: "a limited probe is not selected", available: "c", limitedProbe: "b", requests: ["a", "c"], continues: 1 },
 ])("one three-account sweep: $name", async ({ available, limitedProbe, requests: expected, continues }) => {
   const requests: string[] = [];
   const probes: string[] = [];
@@ -693,12 +697,13 @@ test.each([
       return name.account === limitedProbe ? "quota" : "pong";
     },
     undefined,
-    ["a", "b", "c"],
+    threeAccounts,
   );
   await use(h, async ({ session, manager }) => {
     await session.prompt("try every account once");
     assert.deepEqual(requests, expected);
-    assert.deepEqual(probes, ["b", "c"]);
+    const checks = expected.filter((name) => name !== available).flatMap(() => threeAccounts);
+    assert.deepEqual(probes, checks);
     assert.equal(session.isIdle, true);
     assert.equal(
       manager
@@ -711,7 +716,7 @@ test.each([
     } else {
       await session.prompt("explicit new sweep");
       assert.deepEqual(requests, ["a", "b", "c", "c", "a", "b"]);
-      assert.deepEqual(probes, ["b", "c", "a", "b"]);
+      assert.deepEqual(probes, [...checks, ...checks]);
     }
   });
 });
@@ -768,12 +773,12 @@ test.each([false, true])(
           assert.equal(ready.status, "ready");
         });
       },
-      ["a", "b", "c"],
+      threeAccounts,
     );
     await use(h, async ({ session }) => {
       await session.prompt("adopt the shared continuation without restarting the sweep");
       assert.deepEqual(requests, succeeds ? ["a", "c", "c", "a"] : ["a", "c"]);
-      assert.deepEqual(probes, succeeds ? ["b", "c", "a"] : ["b", "c"]);
+      assert.deepEqual(probes, [...threeAccounts, ...threeAccounts, ...threeAccounts]);
       assert.equal(session.isIdle, true);
       if (succeeds) assert.equal(session.getLastAssistantText(), "fresh sweep recovered");
     });
@@ -806,12 +811,12 @@ test("a successful real tool response ends the sweep before another quota in the
         execute: async () => ({ content: [{ type: "text", text: "COMPLETED_TOOL_RESULT" }], details: {} }),
       });
     },
-    ["a", "b", "c"],
+    threeAccounts,
   );
   await use(h, async ({ session }) => {
     await session.prompt("finish both recoveries");
     assert.deepEqual(requests, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-b", "Bearer offline-c"]);
-    assert.deepEqual(probes, ["b", "c"]);
+    assert.deepEqual(probes, [...threeAccounts, ...threeAccounts]);
     assert.match(inputs[3] ?? "", /COMPLETED_TOOL_RESULT/);
     assert.equal(session.getLastAssistantText(), "second sweep recovered");
   });
@@ -837,7 +842,7 @@ test("an account used earlier in the session remains eligible for a later quota 
     await selection.select({ provider: "openai", account: "b" });
     await session.prompt("a is still eligible");
     assert.deepEqual(requests, ["Bearer offline-a", "Bearer offline-b", "Bearer offline-a"]);
-    assert.deepEqual(probes, ["a"]);
+    assert.deepEqual(probes, ["a", "b"]);
     assert.equal(session.getLastAssistantText(), "available");
   });
 });
@@ -857,11 +862,11 @@ test("a successful probe followed by real quota consumes the last account; new i
   );
   await use(h, async ({ session, manager }) => {
     await session.prompt("first run");
-    assert.equal(probes, 1);
+    assert.equal(probes, 4);
     assert.equal(requests, 2);
     assert.equal(session.isIdle, true);
     await session.prompt("explicit second run");
-    assert.equal(probes, 2);
+    assert.equal(probes, 8);
     assert.equal(requests, 4);
     assert.equal(session.isIdle, true);
     assert.equal(
@@ -873,7 +878,7 @@ test("a successful probe followed by real quota consumes the last account; new i
   });
 });
 
-test("Escape during a later candidate stops the sweep and new input can reuse earlier accounts", async () => {
+test("Escape during a later check stops the sweep and new input can reuse earlier accounts", async () => {
   let entered!: () => void;
   const started = new Promise<void>((resolve) => {
     entered = resolve;
@@ -890,14 +895,14 @@ test("Escape during a later candidate stops the sweep and new input can reuse ea
     },
     async (_store, _adapter, _ctx, _model, name, _credential, signal) => {
       probes.push(name.account);
-      if (!retrying && name.account === "c") {
+      if (!retrying && requests.length === 2 && name.account === "c") {
         entered();
         await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       }
       return "pong";
     },
     undefined,
-    ["a", "b", "c"],
+    threeAccounts,
   );
   await use(h, async ({ session, selection }) => {
     const run = session.prompt("cancel the second candidate");
@@ -905,12 +910,12 @@ test("Escape during a later candidate stops the sweep and new input can reuse ea
     await session.abort();
     await run;
     assert.deepEqual(requests, ["a", "b"]);
-    assert.deepEqual(probes, ["b", "c"]);
+    assert.deepEqual(probes, [...threeAccounts, ...threeAccounts]);
     assert.equal((await selection.ensure()).account, "b");
     retrying = true;
     await session.prompt("start a new sweep");
     assert.deepEqual(requests, ["a", "b", "b", "c", "a"]);
-    assert.deepEqual(probes, ["b", "c", "c", "a"]);
+    assert.deepEqual(probes, [...threeAccounts, ...threeAccounts, ...threeAccounts, ...threeAccounts]);
     assert.equal(session.getLastAssistantText(), "recovered after cancellation");
   });
 });
@@ -932,12 +937,12 @@ test("a settled non-quota failure discards the sweep before an independent idle 
       return "pong";
     },
     undefined,
-    ["a", "b", "c"],
+    threeAccounts,
   );
   await use(h, async ({ session, runtime, selection }) => {
     await session.prompt("quota then unrelated native failure");
     assert.deepEqual(requests, ["a", "b", "b", "b"]);
-    assert.deepEqual(probes, ["b"]);
+    assert.deepEqual(probes, threeAccounts);
     assert.equal(session.isIdle, true);
     nextRequest = true;
     const model = runtime.getModel("openai", "gpt-4o");
@@ -946,22 +951,24 @@ test("a settled non-quota failure discards the sweep before an independent idle 
       messages: [{ role: "user", content: "independent idle request", timestamp: 0 }],
     });
     assert.equal(result.stopReason, "error");
-    assert.deepEqual(probes, ["b", "c"]);
+    assert.deepEqual(probes, [...threeAccounts, ...threeAccounts]);
     assert.equal((await selection.ensure()).account, "c");
     assert.equal(session.isIdle, true);
   });
 });
 
-test("a single saved account can retry natively after quota without a cooldown or probe loop", async () => {
+test("a single saved account gets a ping but its pong cannot cause a retry loop", async () => {
   let requests = 0;
+  const probes: string[] = [];
   const h = await fixture(
     async () => {
       if (++requests === 1)
         return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
       return completed("available again");
     },
-    async () => {
-      throw new Error("No other account to probe");
+    async (_store, _adapters, _ctx, _model, candidate) => {
+      probes.push(candidate.account);
+      return "pong";
     },
   );
   await use(h, async ({ session, store }) => {
@@ -970,9 +977,11 @@ test("a single saved account can retry natively after quota without a cooldown o
       return { ...state, accounts: { a: state.accounts.a } };
     });
     await session.prompt("limited request");
+    assert.deepEqual(probes, ["a"]);
     assert.equal(requests, 1);
     await session.prompt("new request");
     assert.equal(requests, 2);
+    assert.deepEqual(probes, ["a"]);
     assert.equal(session.getLastAssistantText(), "available again");
   });
 });

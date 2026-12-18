@@ -88,9 +88,9 @@ export class OpenAIRequests {
     const operation = AbortSignal.any([signal, controller.signal]);
     const pending: Pending = { revision: selection.revision, controller };
     if (!ctx.isIdle()) session.pending = pending;
-    ctx.ui.notify("OpenAI usage limit reached; trying the remaining accounts in this recovery round.", "warning");
+    ctx.ui.notify("Usage limit reached. Checking all saved OpenAI and Codex accounts.", "warning");
     // Await while the request's operation signal is still active. Escape cancels
-    // the child here; there must be no asynchronous waiting at the final boundary.
+    // all probes here; there must be no asynchronous waiting at the final boundary.
     pending.completion = this.recovery
       .recover(
         selection,

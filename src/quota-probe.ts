@@ -65,8 +65,9 @@ export async function runProbeProcess(
     return response;
   }, providerId);
   try {
+    // Only the probed login can supply authentication, never the active model's headers.
     const stream = api.streamSimple(
-      model,
+      { ...model, headers: undefined },
       ai.normalizeContext({
         systemPrompt: PROBE_SYSTEM_PROMPT,
         messages: [{ role: "user", content: "ping", timestamp: Date.now() }],
@@ -125,16 +126,6 @@ export async function runProbeProcess(
   }
 }
 
-export function resolvePoolModelForProvider(
-  ctx: ExtensionContext,
-  provider: OpenAIPoolProviderId,
-  model: Model<Api>,
-): Model<Api> | undefined {
-  if (model.provider === provider) return isNativePoolModel(model, provider) ? model : undefined;
-  const candidate = ctx.modelRegistry.find(provider, model.id);
-  return candidate && isNativePoolModel(candidate, provider) ? candidate : undefined;
-}
-
 export async function probeAccount(
   store: AccountStore,
   adapters: ReadonlyMap<AccountProviderId, AccountProviderAdapter>,
@@ -146,11 +137,18 @@ export async function probeAccount(
 ): Promise<"pong" | "quota" | "unsupported"> {
   const adapter = adapters.get(candidate.provider);
   if (!adapter) return "unsupported";
-  const targetModel = resolvePoolModelForProvider(ctx, candidate.provider, model);
-  if (!targetModel) {
-    if (candidate.provider === model.provider) throw new Error("OpenAI native probe model is unavailable.");
-    return "unsupported";
-  }
+  const targetModel =
+    candidate.provider === model.provider ? model : ctx.modelRegistry.find(candidate.provider, model.id);
+  // A missing catalog entry prevents routing the conversation, not checking
+  // the same model ID on the other provider's native endpoint.
+  const probeModel = targetModel ?? {
+    ...model,
+    provider: candidate.provider,
+    api: candidate.provider === "openai" ? "openai-responses" : "openai-codex-responses",
+    baseUrl: ctx.modelRegistry.getProvider(candidate.provider)?.baseUrl ?? "",
+    compat: undefined,
+  };
+  if (!isNativePoolModel(probeModel, candidate.provider)) return "unsupported";
   const generation = credentialGeneration(expected);
   if (!generation) throw new QuotaRecoveryError("credential");
   const credential = await refreshStoredAccountCredential(
@@ -180,5 +178,6 @@ export async function probeAccount(
       throw new QuotaRecoveryError("credential");
     });
   signal.throwIfAborted();
-  return runProbeProcess(targetModel, auth, signal);
+  const outcome = await runProbeProcess(probeModel, auth, signal);
+  return !targetModel && outcome === "pong" ? "unsupported" : outcome;
 }

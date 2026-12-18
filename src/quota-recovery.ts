@@ -7,12 +7,14 @@ import { QuotaRecoveryError } from "./quota-failure.js";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
+  listOpenAIPoolAccounts,
   type OpenAIPoolCandidate,
   type OpenAISelection,
   orderOpenAIPoolCandidates,
   poolCandidateKey,
   readSharedSelection,
   type SharedSelection,
+  samePoolCandidate,
 } from "./shared-selection.js";
 import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.js";
 
@@ -23,11 +25,14 @@ type Round = {
   // Ownership spans the sweep; the selection revision fences each representative.
   owner: string;
   revision: string;
+  // Bounds real requests only. Every quota failure probes the full, current pool.
   remaining: OpenAIPoolCandidate[];
   startedAt: number;
   deadline: number;
   result?: RecoveryResult;
 };
+type Pool = ReturnType<typeof listOpenAIPoolAccounts>;
+type Election = { id: string; round: Round; pool?: Pool };
 type RecoveryData = { version: 3; rounds: Record<string, Round>; [key: string]: unknown };
 export type CandidateProbe = (
   candidate: OpenAIPoolCandidate,
@@ -35,14 +40,7 @@ export type CandidateProbe = (
   signal: AbortSignal,
 ) => Promise<"pong" | "quota" | "unsupported">;
 const ROUND_TIMEOUT_MS = 180_000;
-const SKIPPABLE_CANDIDATE_REASONS = new Set([
-  "credential",
-  "authentication",
-  "provider",
-  "reply",
-  "transport",
-  "inference_timeout",
-]);
+
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
   message: "A newer OpenAI recovery round superseded this failure. No automatic retry was scheduled.",
@@ -125,7 +123,7 @@ export class QuotaRecovery {
   ): Promise<RecoveryResult> {
     signal.throwIfAborted();
     const owner = randomUUID();
-    const { id, round, elected } = await this.backend.withLockAsync(async (raw) => {
+    const { id, round, pool } = await this.backend.withLockAsync<Election>(async (raw) => {
       const id = continuation ?? failed.revision;
       const data = parse(raw);
       const accountsData = await this.store.readAsync(signal);
@@ -145,20 +143,19 @@ export class QuotaRecovery {
         existing.result.revision === failed.revision;
       const restart =
         continuation === undefined && existing?.result?.status === "stopped" && existing.owner === retryToken;
-      if (existing && !advance && !restart) return { result: { id, round: existing, elected: false } };
+      if (existing && !advance && !restart) return { result: { id, round: existing } };
       const representative = Object.entries(data.rounds).find(
         ([key, value]) => key !== id && value.revision === failed.revision && value.result?.status !== "stopped",
       );
       // Fresh failures can share the current representative, including late results.
       // Competing continuations must not borrow candidates and repeat earlier accounts.
       if (representative && continuation === undefined)
-        return { result: { id: representative[0], round: representative[1], elected: false } };
+        return { result: { id: representative[0], round: representative[1] } };
       const startedAt = Date.now();
       if (representative || shared?.revision !== failed.revision || (continuation !== undefined && !existing)) {
         return {
           result: {
             id,
-            elected: false,
             round: {
               owner,
               revision: failed.revision,
@@ -171,26 +168,26 @@ export class QuotaRecovery {
           next: `${JSON.stringify(data, null, 2)}\n`,
         };
       }
-      const remaining = advance ? existing.remaining : orderOpenAIPoolCandidates(accountsData, failed);
+      const pool = listOpenAIPoolAccounts(accountsData);
       const created: Round = {
         owner: advance ? existing.owner : owner,
         revision: failed.revision,
-        remaining,
+        remaining: advance ? existing.remaining : orderOpenAIPoolCandidates(accountsData, failed),
         startedAt,
-        // Every candidate gets enough time for child startup and inference; a fixed
-        // deadline could end a large pool before the last account is even probed.
-        deadline: startedAt + (this.timeoutMs ?? Math.max(ROUND_TIMEOUT_MS, remaining.length * 100_000 + 10_000)),
+        // Token refresh is serialized even though inference runs concurrently.
+        deadline: startedAt + (this.timeoutMs ?? Math.max(ROUND_TIMEOUT_MS, pool.length * 100_000 + 10_000)),
       };
       data.rounds[id] = created;
-      return { result: { id, round: created, elected: true }, next: `${JSON.stringify(data, null, 2)}\n` };
+      // Credentials belong to the elected process, never to the shared recovery file.
+      return { result: { id, round: created, pool }, next: `${JSON.stringify(data, null, 2)}\n` };
     }, signal);
     if (round.result) return round.result;
-    if (!elected) return this.wait(id, round, signal);
+    if (!pool) return this.wait(id, round, signal);
     let result: RecoveryResult;
     const deadline = AbortSignal.timeout(Math.max(1, round.deadline - Date.now()));
     const operation = AbortSignal.any([signal, deadline]);
     try {
-      result = await this.lead(id, failed, round, probe, operation);
+      result = await this.lead(id, round, pool, probe, operation);
     } catch (error) {
       result = {
         status: "stopped",
@@ -235,68 +232,57 @@ export class QuotaRecovery {
 
   private async lead(
     id: string,
-    failed: SharedSelection,
     round: Round,
+    pool: Pool,
     probe: CandidateProbe,
     signal: AbortSignal,
   ): Promise<RecoveryResult> {
-    while (true) {
-      signal.throwIfAborted();
-      const accountsData = await this.store.readAsync(signal);
-      if (readSharedSelection(accountsData)?.revision !== failed.revision)
-        return {
-          status: "stopped",
-          message: "OpenAI shared selection changed; pending quota recovery was superseded.",
-        };
-      const candidate = round.remaining.shift();
-      if (candidate === undefined)
-        return {
-          status: "stopped",
-          message:
-            "All OpenAI OAuth accounts were tried. No automatic retry was scheduled. Send a new request to retry.",
-        };
-      const credential = getPoolCredential(accountsData, candidate);
-      if (!credential) continue;
-      const generation = credentialGeneration(credential);
-      if (!generation) throw new Error("OpenAI probe account unavailable.");
-      const watchController = new AbortController();
-      const probeController = new AbortController();
-      const probeSignal = AbortSignal.any([signal, probeController.signal]);
-      const watchSignal = AbortSignal.any([signal, watchController.signal]);
-      // Bounded polling exists only during this explicitly requested recovery. A manual
-      // switch cancels the owned child; it never competes with a late probe publication.
-      const watch = (async () => {
-        try {
-          while (!watchSignal.aborted) {
-            await delay(100, undefined, { signal: watchSignal });
-            const latest = await this.store.readAsync(watchSignal);
-            if (readSharedSelection(latest)?.revision !== failed.revision) {
-              probeController.abort();
-              return;
-            }
-          }
-        } catch {
-          if (!watchSignal.aborted) probeController.abort();
-        }
-      })();
-      let outcome: "pong" | "quota" | "unsupported";
+    signal.throwIfAborted();
+    const verified = new Map<string, string>();
+    let limited = 0;
+    const watchController = new AbortController();
+    const probeController = new AbortController();
+    const probeSignal = AbortSignal.any([signal, probeController.signal]);
+    const watchSignal = AbortSignal.any([signal, watchController.signal]);
+    // One watcher cancels all in-flight probes on a manual switch.
+    const watch = (async () => {
       try {
-        outcome = await probe(candidate, credential, probeSignal);
-      } catch (error) {
-        probeSignal.throwIfAborted();
-        // Candidate-scoped failures must not block probing the remaining healthy accounts.
-        if (error instanceof QuotaRecoveryError && SKIPPABLE_CANDIDATE_REASONS.has(error.reason)) continue;
-        throw error;
-      } finally {
-        watchController.abort();
-        await watch;
+        while (!watchSignal.aborted) {
+          await delay(100, undefined, { signal: watchSignal });
+          const latest = await this.store.readAsync(watchSignal);
+          if (readSharedSelection(latest)?.revision !== round.revision) {
+            probeController.abort();
+            return;
+          }
+        }
+      } catch {
+        if (!watchSignal.aborted) probeController.abort();
       }
-      probeSignal.throwIfAborted();
-      const latest = await this.store.readAsync(signal);
-      if (credentialGeneration(getPoolCredential(latest, candidate)) !== generation) {
-        throw new Error("OpenAI probe account was replaced.");
-      }
-      if (outcome === "quota" || outcome === "unsupported") continue;
+    })();
+    try {
+      const outcomes = await Promise.allSettled(
+        pool.map(async ({ credential, ...candidate }) => {
+          probeSignal.throwIfAborted();
+          const generation = credentialGeneration(credential);
+          if (!generation) throw new QuotaRecoveryError("credential");
+          const outcome = await probe(candidate, credential, probeSignal);
+          if (outcome === "quota") limited++;
+          if (outcome === "pong") verified.set(poolCandidateKey(candidate), generation);
+        }),
+      );
+      if (outcomes.length && outcomes.every((outcome) => outcome.status === "rejected")) throw outcomes[0].reason;
+    } finally {
+      watchController.abort();
+      await watch;
+    }
+    probeSignal.throwIfAborted();
+    const latest = await this.store.readAsync(signal);
+    if (readSharedSelection(latest)?.revision !== round.revision) return SUPERSEDED_ROUND;
+
+    // Response timing never decides the winner. A ping alone does not spend a real retry.
+    for (const candidate of round.remaining) {
+      const generation = verified.get(poolCandidateKey(candidate));
+      if (!generation || credentialGeneration(getPoolCredential(latest, candidate)) !== generation) continue;
       // Serialize result publication with waiter expiry. No inference runs under this
       // lock; a timed-out/dead representative cannot publish after its round stopped.
       return this.backend.withLockAsync(async (raw) => {
@@ -310,7 +296,7 @@ export class QuotaRecovery {
           candidate,
           signal,
           () => !signal.aborted && Date.now() < round.deadline,
-          failed.revision,
+          round.revision,
           generation,
         );
         const result: RecoveryResult = published
@@ -319,10 +305,15 @@ export class QuotaRecovery {
               status: "stopped",
               message: "A newer OpenAI selection or credential superseded the verified probe.",
             };
-        current.remaining = round.remaining;
+        current.remaining = current.remaining.filter((entry) => !samePoolCandidate(entry, candidate));
         current.result = result;
         return { result, next: `${JSON.stringify(data, null, 2)}\n` };
       }, signal);
     }
+    const message =
+      pool.length > 0 && limited === pool.length
+        ? "All checked accounts reported a usage limit."
+        : "No saved OpenAI or Codex account is eligible for automatic retry.";
+    return { status: "stopped", message: `${message} Send a new request to retry.` };
   }
 }

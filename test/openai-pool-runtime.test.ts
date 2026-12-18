@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
 import { InMemoryCredentialStore, InMemoryModelsStore, type ProviderStreams } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -43,13 +44,13 @@ const credentials = (access: string) => ({
   expires: Date.now() + 3_600_000,
 });
 
-function completed() {
+function completed(text = "pool-ok") {
   const item = {
     type: "message",
     id: "offline-message",
     role: "assistant",
     status: "completed",
-    content: [{ type: "output_text", text: "pool-ok", annotations: [] }],
+    content: [{ type: "output_text", text, annotations: [] }],
   };
   const events = [
     { type: "response.created", response: { id: "offline-response" } },
@@ -66,9 +67,11 @@ type RequestRecord = {
   account: string;
   authorization: string | null;
   accountId: string | null;
+  body: string;
 };
 type FixtureOptions = {
   includeSecond?: boolean;
+  modelId?: string;
   builtinCredentials?: InMemoryCredentialStore;
   errorResponse?: (
     provider: OpenAIPoolCandidate["provider"],
@@ -98,13 +101,27 @@ async function fixture(
   const selection = new OpenAISelection(store);
   await selection.select(initial);
   const requests: RequestRecord[] = [];
-  const probes: OpenAIPoolCandidate[] = [];
+  const probes: RequestRecord[] = [];
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     const authorization = request.headers.get("authorization");
     const provider = new URL(request.url).host === "chatgpt.com" ? "openai-codex" : "openai";
     const account = provider === "openai-codex" ? "z" : (authorization ?? "").replace("Bearer offline-", "");
-    requests.push({ provider, account, authorization, accountId: request.headers.get("chatgpt-account-id") });
+    const record: RequestRecord = {
+      provider,
+      account,
+      authorization,
+      accountId: request.headers.get("chatgpt-account-id"),
+      body:
+        request.headers.get("content-encoding") === "zstd"
+          ? zstdDecompressSync(await request.arrayBuffer()).toString()
+          : await request.text(),
+    };
+    if (record.body.includes('"ping"')) {
+      probes.push(record);
+      return completed("pong");
+    }
+    requests.push(record);
     const custom = await resolved.errorResponse?.(provider, account, requests.length);
     if (custom) return custom;
     if (limited.has(`${provider}:${account}`)) {
@@ -153,10 +170,6 @@ async function fixture(
           store,
           recoveryBackend: new FileAccountStorageBackend(join(directory, "recovery.json")),
           providers: Object.values(providers),
-          probe: async (_store, _adapters, _ctx, _model, candidate) => {
-            probes.push(candidate);
-            return "pong";
-          },
         });
       },
     ],
@@ -169,7 +182,7 @@ async function fixture(
     modelsPath: null,
     refreshOnCreate: false,
   });
-  const model = runtime.getModel(modelProvider, "gpt-5.5");
+  const model = runtime.getModel(modelProvider, resolved.modelId ?? "gpt-5.5");
   assert.ok(model);
   const manager = SessionManager.inMemory(directory);
   const { session } = await createAgentSession({
@@ -200,6 +213,9 @@ async function fixture(
     },
   };
 }
+
+const pair = ["openai-codex:z", "openai:a"];
+const probeKeys = (records: RequestRecord[]) => records.map(({ provider, account }) => `${provider}:${account}`).sort();
 
 const routes = [
   { source: "openai", initial: { provider: "openai", account: "a" }, target: "openai-codex", targetAccount: "z" },
@@ -282,7 +298,14 @@ test.each(routes)(
         h.requests.map(({ provider, account }) => `${provider}:${account}`),
         [`${initial.provider}:${initial.account}`, `${target}:${targetAccount}`],
       );
-      assert.deepEqual(h.probes, [{ provider: target, account: targetAccount }]);
+      assert.deepEqual(probeKeys(h.probes), pair);
+      for (const probe of h.probes) {
+        const codex = probe.provider === "openai-codex";
+        assert.equal(probe.authorization, codex ? `Bearer ${codexAccess}` : "Bearer offline-a");
+        assert.equal(probe.accountId, codex ? "offline-codex" : null);
+        assert.doesNotMatch(probe.body, /original prompt|AGENTS|powershell/);
+        assert.equal(JSON.parse(probe.body).tools, undefined);
+      }
       assert.equal(h.session.getLastAssistantText(), "pool-ok");
       const continuations = h.manager
         .getEntries()
@@ -301,7 +324,26 @@ test.each(routes)(
   },
 );
 
-test("quota sweeps every OpenAI and Codex account once and then stops", async () => {
+test("a ping checks the same model ID on both native endpoints even when Codex lacks a catalog entry", async () => {
+  const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(["openai:a"]), {
+    modelId: "gpt-4o",
+  });
+  try {
+    await h.session.prompt("do not replay on an unsupported model");
+    assert.deepEqual(probeKeys(h.probes), pair);
+    assert.ok(h.probes.every(({ body }) => JSON.parse(body).model === "gpt-4o"));
+    assert.deepEqual(
+      h.requests.map(({ account }) => account),
+      ["a"],
+    );
+    assert.equal((await h.selection.ensure()).account, "a");
+    assert.deepEqual(h.errors, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("each real quota failure pings all logins but only sends the conversation once per account", async () => {
   const h = await fixture(
     { provider: "openai", account: "a" },
     "openai",
@@ -314,10 +356,10 @@ test("quota sweeps every OpenAI and Codex account once and then stops", async ()
       h.requests.map(({ provider, account }) => `${provider}:${account}`),
       ["openai:a", "openai:b", "openai-codex:z"],
     );
-    assert.deepEqual(h.probes, [
-      { provider: "openai", account: "b" },
-      { provider: "openai-codex", account: "z" },
-    ]);
+    assert.equal(h.probes.length, 9);
+    for (let offset = 0; offset < h.probes.length; offset += 3) {
+      assert.deepEqual(probeKeys(h.probes.slice(offset, offset + 3)), [...pair, "openai:b"]);
+    }
     assert.equal(
       h.manager
         .getEntries()
@@ -363,7 +405,7 @@ test("deactivated_workspace on Codex triggers automatic pool recovery", async ()
       h.requests.map(({ provider, account }) => `${provider}:${account}`),
       ["openai-codex:z", "openai:a"],
     );
-    assert.deepEqual(h.probes, [{ provider: "openai", account: "a" }]);
+    assert.deepEqual(probeKeys(h.probes), pair);
     assert.equal(h.session.getLastAssistantText(), "pool-ok");
     assert.deepEqual(h.errors, []);
   } finally {
@@ -392,7 +434,7 @@ test("workplace individual usage limit on OpenAI triggers automatic pool recover
       h.requests.map(({ provider, account }) => `${provider}:${account}`),
       ["openai:a", "openai-codex:z"],
     );
-    assert.deepEqual(h.probes, [{ provider: "openai-codex", account: "z" }]);
+    assert.deepEqual(probeKeys(h.probes), pair);
     assert.equal(h.session.getLastAssistantText(), "pool-ok");
     assert.deepEqual(h.errors, []);
   } finally {
@@ -432,7 +474,7 @@ test("queued followUp sent during streaming does not suppress quota recovery", a
       h.requests.map(({ provider, account }) => `${provider}:${account}`),
       ["openai:a", "openai-codex:z"],
     );
-    assert.deepEqual(h.probes, [{ provider: "openai-codex", account: "z" }]);
+    assert.deepEqual(probeKeys(h.probes), pair);
     assert.equal((await h.selection.ensure()).provider, "openai-codex");
     assert.equal(h.session.getLastAssistantText(), "pool-ok");
     assert.deepEqual(h.errors, []);

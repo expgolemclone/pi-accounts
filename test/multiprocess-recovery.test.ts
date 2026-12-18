@@ -51,7 +51,7 @@ async function fixture() {
     child: ChildProcess;
     closed: Promise<unknown[]>;
     ready: Promise<void>;
-    probe: Promise<void>;
+    twoProbes: Promise<void>;
     result: Promise<RecoveryResult>;
     run: (options?: {
       hold?: boolean;
@@ -74,9 +74,10 @@ async function fixture() {
     const ready = new Promise<void>((resolve) => {
       resolveReady = resolve;
     });
-    let resolveProbe!: () => void;
-    const probe = new Promise<void>((resolve) => {
-      resolveProbe = resolve;
+    let started = 0;
+    let resolveTwoProbes!: () => void;
+    const twoProbes = new Promise<void>((resolve) => {
+      resolveTwoProbes = resolve;
     });
     const result = new Promise<RecoveryResult>((resolve, reject) => {
       child.on("error", reject);
@@ -85,7 +86,7 @@ async function fixture() {
         if (message.kind === "ready") resolveReady();
         else if (message.kind === "probe") {
           probes++;
-          resolveProbe();
+          if (++started === 2) resolveTwoProbes();
         } else if (message.kind === "result" && message.result) resolve(message.result);
         else reject(new Error("Unexpected recovery worker message"));
       });
@@ -99,7 +100,7 @@ async function fixture() {
       child,
       closed,
       ready,
-      probe,
+      twoProbes,
       result,
       run: (options: Parameters<Actor["run"]>[0] = {}) =>
         child.send({ directory, failed, timeoutMs: 5_000, hold: false, quota: false, ...options }),
@@ -141,14 +142,14 @@ test("independent processes elect one representative and coalesce a late failure
   assert.ok(late);
   for (const actor of actors) actor.run();
   const results = await Promise.all(actors.map((actor) => actor.result));
-  assert.equal(h.probes(), 1, JSON.stringify(results));
+  assert.equal(h.probes(), 2, JSON.stringify(results));
   assert.ok(results.every((result) => result.status === "ready"));
   assert.deepEqual(results[0], results[1]);
   assert.deepEqual(results[1], results[2]);
   assert.equal((await h.selection.ensure()).account, "b");
   late.run();
   assert.deepEqual(await late.result, results[0]);
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   await Promise.all([...actors, late].map((actor) => actor.closed));
 });
 
@@ -158,19 +159,19 @@ test("new requests in independent processes elect just one fresh representative 
   assert.ok(first);
   first.run({ quota: true });
   assert.equal((await first.result).status, "stopped");
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   const token = await h.retryToken();
   assert.ok(token);
   for (const actor of actors) actor.run({ retryToken: token });
   const results = await Promise.all(actors.map((actor) => actor.result));
   assert.equal(results[0]?.status, "ready");
   assert.deepEqual(results[0], results[1]);
-  assert.equal(h.probes(), 2);
+  assert.equal(h.probes(), 4);
   assert.equal((await h.selection.ensure()).account, "b");
   await Promise.all([first, ...actors].map((actor) => actor.closed));
 });
 
-test("independent processes resume one sweep without revisiting earlier candidates", async () => {
+test("independent processes share each full check without repeating real retries", async () => {
   await h.store.updateProvider("openai", (state) => ({
     ...state,
     accounts: {
@@ -196,16 +197,16 @@ test("independent processes resume one sweep without revisiting earlier candidat
   const failed = await h.selection.ensure();
   assert.equal(failed.account, "b");
   leader.run({ failed, continuation: ready.round });
-  await leader.probe;
+  await leader.twoProbes;
   waiter.run({ failed, continuation: ready.round });
   const [result, shared] = await Promise.all([leader.result, waiter.result]);
   assert.equal(result.status, "ready");
   assert.deepEqual(shared, result);
   assert.equal((await h.selection.ensure()).account, "c");
-  assert.equal(h.probes(), 2);
+  assert.equal(h.probes(), 6);
   late.run({ failed, continuation: ready.round });
   assert.deepEqual(await late.result, result);
-  assert.equal(h.probes(), 2);
+  assert.equal(h.probes(), 6);
 });
 
 test("a dead representative stops waiters at its deadline without another probe", async () => {
@@ -213,11 +214,11 @@ test("a dead representative stops waiters at its deadline without another probe"
   const waiter = h.actors[1];
   assert.ok(leader && waiter);
   leader.run({ hold: true, timeoutMs: 500 });
-  await leader.probe;
+  await leader.twoProbes;
   waiter.run({ timeoutMs: 500 });
   leader.child.kill();
   assert.equal((await waiter.result).status, "stopped");
-  assert.equal(h.probes(), 1);
+  assert.equal(h.probes(), 2);
   assert.equal((await h.selection.ensure()).account, "a");
   await waiter.closed;
 });
