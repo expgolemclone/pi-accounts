@@ -1,4 +1,15 @@
+import { cp, mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { Key, type KeyId, matchesKey } from "@earendil-works/pi-tui";
+
+export async function stageExtension(agentDir: string) {
+  const extension = join(agentDir, "extensions", "pi-accounts");
+  await mkdir(extension, { recursive: true });
+  for (const path of ["package.json", "package-lock.json", "src"]) {
+    await cp(new URL(`../${path}`, import.meta.url), join(extension, path), { recursive: true });
+  }
+  return extension;
+}
 
 type MockHandler = (...args: unknown[]) => unknown;
 

@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import type { StoredCredential } from "../account-store.js";
-import { type OpenAIPoolCandidate, poolCandidateKey } from "../shared-selection.js";
-import { GitHubError, type GitHubSession, githubFiles, loginPath } from "./files.js";
-import { matchesCache, type SharedLogin, transferable } from "./login.js";
-import { hasPending } from "./pending.js";
+import type { StoredCredential } from "../account-store.ts";
+import { type OpenAIPoolCandidate, poolCandidateKey } from "../shared-selection.ts";
+import { GitHubError, type GitHubSession, githubFiles, loginPath } from "./files.ts";
+import { matchesCache, type SharedLogin, transferable } from "./login.ts";
+import { hasPending } from "./pending.ts";
 
 export type LocalLogin = OpenAIPoolCandidate & { credential: StoredCredential };
 export type Change = "added" | "updated" | "unchanged" | "conflicts";

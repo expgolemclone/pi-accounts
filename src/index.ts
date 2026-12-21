@@ -1,1 +1,1 @@
-export { default } from "./accounts.js";
+export { default } from "./accounts.ts";

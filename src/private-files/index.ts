@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { windowsPrivacy } from "./windows-private-paths.js";
+import { windowsPrivacy } from "./windows-private-paths.ts";
 
 interface PrivatePathOptions {
   directory?: boolean;

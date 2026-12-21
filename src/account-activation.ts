@@ -1,12 +1,12 @@
-import type { PersistSelection, SessionSelectionOwner, SyncProvider } from "./account-session.js";
-import { type AccountStore, getOwnCredential, parseAccountName } from "./account-store.js";
+import type { PersistSelection, SessionSelectionOwner, SyncProvider } from "./account-session.ts";
+import { type AccountStore, getOwnCredential, parseAccountName } from "./account-store.ts";
 import type {
   AccountActivationErrorCode,
   AccountActivationResult,
   AccountsActivationRequest,
-} from "./accounts-protocol.js";
-import type { AccountProviderId } from "./oauth.js";
-import { type EnsureActiveProviderAuthResult, redactTokenText } from "./runtime-auth.js";
+} from "./accounts-protocol.ts";
+import type { AccountProviderId } from "./oauth.ts";
+import { type EnsureActiveProviderAuthResult, redactTokenText } from "./runtime-auth.ts";
 
 export type AccountActivationRequest = Omit<AccountsActivationRequest, "reply"> & { isCurrent?: () => boolean };
 export type AccountActivationOutcome = AccountActivationResult & { message?: string; removedAccount?: string };

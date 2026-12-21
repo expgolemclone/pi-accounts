@@ -6,20 +6,20 @@ import {
   type ProviderStreams,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.js";
+import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.ts";
 import {
   CODEX_QUOTA_FALLBACK_MESSAGE,
   captureQuotaEvidence,
   isPoolQuotaError,
   OPENAI_QUOTA_CODE,
   OPENAI_QUOTA_MESSAGE,
-} from "./quota-errors.js";
+} from "./quota-errors.ts";
 import {
   getPoolCredential,
   type OpenAIPoolCandidate,
   type OpenAIPoolProviderId,
   type SharedSelection,
-} from "./shared-selection.js";
+} from "./shared-selection.ts";
 
 export type StreamWrapper = (stream: ProviderStreams["streamSimple"]) => ProviderStreams["streamSimple"];
 

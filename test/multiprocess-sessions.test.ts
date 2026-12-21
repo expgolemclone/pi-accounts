@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 import { afterAll, beforeAll, test } from "vitest";
 import { AccountStore } from "../src/account-store.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
@@ -21,19 +20,7 @@ const deferred = <T>() => {
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "accounts-live-sessions-"));
-  const cache = fileURLToPath(new URL("../node_modules/.cache/", import.meta.url));
-  await mkdir(cache, { recursive: true });
-  const artifacts = await mkdtemp(join(cache, "accounts-sessions-"));
-  const worker = join(artifacts, "session-worker.mjs");
-  await build({
-    entryPoints: [fileURLToPath(new URL("./fixtures/session-worker.ts", import.meta.url))],
-    outfile: worker,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    packages: "external",
-    logLevel: "silent",
-  });
+  const worker = fileURLToPath(new URL("./fixtures/session-worker.ts", import.meta.url));
   const store = new AccountStore(new FileAccountStorageBackend(join(directory, "accounts.json")));
   await store.updateProvider("openai", () => ({
     active: "a",
@@ -51,7 +38,7 @@ async function fixture() {
   }));
   let probes = 0;
   const actors = Array.from({ length: 4 }, () => {
-    const child = spawn(process.execPath, [worker], {
+    const child = spawn(process.execPath, ["--import", "tsx", worker], {
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       windowsHide: true,
       env: { ...process.env, PI_ACCOUNT: undefined },
@@ -94,7 +81,6 @@ async function fixture() {
         if (actor.child.exitCode === null && actor.child.signalCode === null) actor.child.kill();
       await Promise.all(actors.map((actor) => actor.closed));
       await rm(directory, { recursive: true, force: true });
-      await rm(artifacts, { recursive: true, force: true });
     },
   };
 }

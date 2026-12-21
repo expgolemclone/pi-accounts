@@ -1,5 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { defineOwn, defineOwnMap, parseAccountName } from "./account-store.js";
+import { defineOwn, defineOwnMap, parseAccountName } from "./account-store.ts";
 
 export const ACCOUNT_SELECTION_ENTRY_TYPE = "pi-accounts-selection";
 const ACCOUNT_SELECTION_VERSION = 1;

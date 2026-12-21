@@ -16,14 +16,14 @@ import {
   getOwnCredential,
   type ProviderAccountsData,
   type StoredCredential,
-} from "./account-store.js";
-import type { AccountActivationErrorCode } from "./accounts-protocol.js";
-import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-verification.js";
-import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
-import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential-source.js";
-import { isRejectedGrant } from "./oauth-errors.js";
-import type { StreamWrapper } from "./quota-tracking.js";
-import { isOpenAIPoolProvider, removeStoredAccount } from "./shared-selection.js";
+} from "./account-store.ts";
+import type { AccountActivationErrorCode } from "./accounts-protocol.ts";
+import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-verification.ts";
+import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.ts";
+import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential-source.ts";
+import { isRejectedGrant } from "./oauth-errors.ts";
+import type { StreamWrapper } from "./quota-tracking.ts";
+import { isOpenAIPoolProvider, removeStoredAccount } from "./shared-selection.ts";
 
 export const RUNTIME_FAIL_CLOSED_API_KEY = "pi-accounts-auth-failed";
 const RUNTIME_HEADER_AUTH_SELECTOR = "pi-accounts-header-auth";
@@ -151,7 +151,7 @@ export async function refreshStoredAccountCredential(
       const refreshed =
         current.piAccountsGitHub === undefined
           ? await refresh(current)
-          : await (await import("./github/refresh.js")).refreshGitHubAccount(
+          : await (await import("./github/refresh.ts")).refreshGitHubAccount(
               current.piAccountsGitHub,
               providerId,
               name,

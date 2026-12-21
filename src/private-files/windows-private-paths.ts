@@ -1,6 +1,6 @@
-import { createRequire } from "node:module";
 import { toNamespacedPath } from "node:path";
 import type * as Koffi from "koffi";
+import { runtimeRequire } from "../runtime-dependencies.ts";
 
 const FILE_ALL_ACCESS = 0x1f01ff;
 const READ_CONTROL = 0x20000;
@@ -15,7 +15,7 @@ type Pointer = bigint | null;
 type Handle = number | bigint;
 
 function loadApi() {
-  const koffi = createRequire(import.meta.url)("koffi") as typeof Koffi;
+  const koffi: typeof Koffi = runtimeRequire("koffi");
   const kernel = koffi.load("kernel32.dll");
   const security = koffi.load("advapi32.dll");
   const attributes = koffi.struct({ length: "uint32", descriptor: "void *", inherit: "int" });

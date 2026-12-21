@@ -9,8 +9,8 @@ import {
   type ProviderAccountsData,
   parseAccountName,
   type StoredCredential,
-} from "./account-store.js";
-import type { AccountProviderId } from "./oauth.js";
+} from "./account-store.ts";
+import type { AccountProviderId } from "./oauth.ts";
 
 export const OPENAI_POOL_PROVIDERS = ["openai", "openai-codex"] as const;
 export type OpenAIPoolProviderId = (typeof OPENAI_POOL_PROVIDERS)[number];

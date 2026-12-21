@@ -15,8 +15,10 @@ import {
   utimesSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import { ensurePrivateDirectorySync, readPrivateFileSync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
-import lockfile from "proper-lockfile";
+import { ensurePrivateDirectorySync, readPrivateFileSync, writePrivateFileSync } from "./private-files/index.ts";
+import { runtimeRequire } from "./runtime-dependencies.ts";
+
+const lockfile: typeof import("proper-lockfile") = runtimeRequire("proper-lockfile");
 
 const DEFAULT_SYNC_LOCK_TIMEOUT_MS = 200;
 const SYNC_LOCK_RETRY_INTERVAL_MS = 20;

@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { parseAccountName } from "../account-store.js";
-import { isOpenAIPoolProvider, type OpenAIPoolProviderId } from "../shared-selection.js";
+import { parseAccountName } from "../account-store.ts";
+import { isOpenAIPoolProvider, type OpenAIPoolProviderId } from "../shared-selection.ts";
 
 const execute = promisify(execFile);
 const API_BASE = "https://api.github.com";

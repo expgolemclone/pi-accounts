@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync } from "node:fs";
 
-export { assertPrivatePathSync as assertPrivateFile } from "@expgolemclone/pi-private-files";
+export { assertPrivatePathSync as assertPrivateFile } from "../src/private-files/index.ts";
 
 export function weakenFilePermissions(path: string): void {
   if (process.platform === "win32") {

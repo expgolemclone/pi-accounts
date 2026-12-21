@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type AccountActivationOutcome, type ActivateAccount, createAccountActivation } from "./account-activation.js";
+import { type AccountActivationOutcome, type ActivateAccount, createAccountActivation } from "./account-activation.ts";
 import {
   type PersistSelection,
   type ProviderSessionState,
   SessionSelectionOwner,
   type SyncProvider,
-} from "./account-session.js";
+} from "./account-session.ts";
 import {
   AccountStore,
   defineOwn,
@@ -14,33 +14,33 @@ import {
   normalizeStoredCredential,
   parseAccountName,
   type StoredCredential,
-} from "./account-store.js";
-import { registerAccountsProtocol } from "./accounts-protocol.js";
-import { completeGitHubCommand } from "./github/actions.js";
+} from "./account-store.ts";
+import { registerAccountsProtocol } from "./accounts-protocol.ts";
+import { completeGitHubCommand } from "./github/actions.ts";
 import {
   type AccountProviderAdapter,
   type AccountProviderId,
   createBuiltinProviderAdapters,
   loginWithOAuthUI,
   SUPPORTED_PROVIDER_IDS,
-} from "./oauth.js";
+} from "./oauth.ts";
 import {
   parseCredentialReadinessRequest,
   parseCredentialRequest,
   registerOAuthCredentialReadiness,
   registerOAuthCredentialSource,
-} from "./oauth-credential-source.js";
-import { OpenAIRequests } from "./openai-requests.js";
-import type { probeAccount } from "./quota-probe.js";
-import { QuotaRecovery } from "./quota-recovery.js";
-import { isNativePoolModel } from "./quota-tracking.js";
+} from "./oauth-credential-source.ts";
+import { OpenAIRequests } from "./openai-requests.ts";
+import type { probeAccount } from "./quota-probe.ts";
+import { QuotaRecovery } from "./quota-recovery.ts";
+import { isNativePoolModel } from "./quota-tracking.ts";
 import {
   type EnsureActiveProviderAuthResult,
   notifyRevokedLogin,
   RUNTIME_FAIL_CLOSED_API_KEY,
   RuntimeAuthCoordinator,
   redactTokenText,
-} from "./runtime-auth.js";
+} from "./runtime-auth.ts";
 import {
   ACCOUNT_SELECTION_ENTRY_TYPE,
   cloneAccountSelections,
@@ -48,7 +48,7 @@ import {
   type ProviderAccountSelections,
   restoreAccountSelections,
   setAccountSelection,
-} from "./session-selection.js";
+} from "./session-selection.ts";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
@@ -58,8 +58,8 @@ import {
   readSharedSelection,
   removeStoredAccount,
   shouldPreconfigureOpenAIPool,
-} from "./shared-selection.js";
-import type { AccountStorageBackend } from "./storage.js";
+} from "./shared-selection.ts";
+import type { AccountStorageBackend } from "./storage.ts";
 
 export {
   ACCOUNTS_FILE,
@@ -70,7 +70,7 @@ export {
   parseAccountName,
   parseAccountsData,
   type StoredCredential,
-} from "./account-store.js";
+} from "./account-store.ts";
 
 export const ACCOUNTS_STATUS_KEY = "accounts";
 export const FAIL_CLOSED_API_KEY = RUNTIME_FAIL_CLOSED_API_KEY;
@@ -824,7 +824,7 @@ function createAccountCommand(
       if (!menuOwner.isCurrent()) return;
       const command = args.trim().replace(/\s+/g, " ");
       if (command === "github" || command.startsWith("github ")) {
-        const { runGitHubCommand } = await import("./github/menu.js");
+        const { runGitHubCommand } = await import("./github/menu.ts");
         if (menuOwner.isCurrent()) {
           const previousRevision = readSharedSelectionSnapshot(store);
           await runGitHubCommand(command, ctx, store, menuOwner.signal);
@@ -842,7 +842,7 @@ function createAccountCommand(
         }
         return;
       }
-      const { showAccountsMenu } = await import("./account-menu.js");
+      const { showAccountsMenu } = await import("./account-menu.ts");
       if (!menuOwner.isCurrent()) return;
       await showAccountsMenu(
         ctx,

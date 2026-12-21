@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AccountProviderId } from "./oauth.js";
-import type { EnsureActiveProviderAuthResult, RuntimeAuthCoordinator } from "./runtime-auth.js";
-import type { ProviderAccountSelections } from "./session-selection.js";
+import type { AccountProviderId } from "./oauth.ts";
+import type { EnsureActiveProviderAuthResult, RuntimeAuthCoordinator } from "./runtime-auth.ts";
+import type { ProviderAccountSelections } from "./session-selection.ts";
 
 type SessionEntryWriter = { appendCustomEntry(customType: string, data?: unknown): string };
 

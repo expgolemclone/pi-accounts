@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 import { afterEach, beforeEach, test } from "vitest";
 import { AccountStore } from "../src/account-store.js";
 import { QuotaRecovery, type RecoveryResult } from "../src/quota-recovery.js";
@@ -14,20 +13,7 @@ import { FileAccountStorageBackend } from "../src/storage.js";
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "accounts-process-election-"));
-  const repository = fileURLToPath(new URL("../", import.meta.url));
-  const cache = join(repository, "node_modules", ".cache");
-  await mkdir(cache, { recursive: true });
-  const artifacts = await mkdtemp(join(cache, "accounts-election-"));
-  const worker = join(artifacts, "worker.mjs");
-  await build({
-    entryPoints: [fileURLToPath(new URL("./fixtures/quota-worker.ts", import.meta.url))],
-    outfile: worker,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    packages: "external",
-    logLevel: "silent",
-  });
+  const worker = fileURLToPath(new URL("./fixtures/quota-worker.ts", import.meta.url));
   const store = new AccountStore(new FileAccountStorageBackend(join(directory, "accounts.json")));
   const selection = new OpenAISelection(store);
   await store.updateProvider("openai", () => ({
@@ -64,7 +50,7 @@ async function fixture() {
   };
   const children: Actor[] = [];
   function start(): Actor {
-    const child = spawn(process.execPath, [worker], {
+    const child = spawn(process.execPath, ["--import", "tsx", worker], {
       cwd: dirname(worker),
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       windowsHide: true,
@@ -122,7 +108,6 @@ async function fixture() {
         if (instance.child.exitCode === null && instance.child.signalCode === null) instance.child.kill();
       await Promise.all(children.map((instance) => instance.closed));
       await rm(directory, { recursive: true, force: true });
-      await rm(artifacts, { recursive: true, force: true });
     },
   };
 }

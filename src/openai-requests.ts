@@ -9,12 +9,12 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AccountStore, StoredCredential } from "./account-store.js";
-import type { AccountProviderAdapter, AccountProviderId } from "./oauth.js";
-import type { probeAccount } from "./quota-probe.js";
-import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.js";
-import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.js";
-import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.js";
+import type { AccountStore, StoredCredential } from "./account-store.ts";
+import type { AccountProviderAdapter, AccountProviderId } from "./oauth.ts";
+import type { probeAccount } from "./quota-probe.ts";
+import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.ts";
+import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.ts";
+import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.ts";
 
 export type OpenAIRequestAuth = {
   selection: SharedSelection;
@@ -54,7 +54,7 @@ export class OpenAIRequests {
     private readonly current: (ctx: ExtensionContext) => boolean,
     private readonly snapshot: () => SharedSelection | undefined,
     private readonly probe: typeof probeAccount = async (...args) => {
-      const { probeAccount } = await import("./quota-probe.js");
+      const { probeAccount } = await import("./quota-probe.ts");
       return probeAccount(...args);
     },
   ) {

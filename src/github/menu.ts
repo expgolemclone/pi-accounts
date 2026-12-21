@@ -1,10 +1,10 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { AccountStore } from "../account-store.js";
-import { poolCandidateKey } from "../shared-selection.js";
-import { localLogins, pullLogins, pushLogins, sharedLogins, unshareLogins } from "./accounts.js";
-import { githubActions } from "./actions.js";
-import { GitHubError, githubFiles } from "./files.js";
-import type { ConfirmMirror, TransferCounts } from "./transfer.js";
+import type { AccountStore } from "../account-store.ts";
+import { poolCandidateKey } from "../shared-selection.ts";
+import { localLogins, pullLogins, pushLogins, sharedLogins, unshareLogins } from "./accounts.ts";
+import { githubActions } from "./actions.ts";
+import { GitHubError, githubFiles } from "./files.ts";
+import type { ConfirmMirror, TransferCounts } from "./transfer.ts";
 
 const STATUS = "accounts-github";
 

@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type AccountStore, credentialGeneration, parseAccountName, type StoredCredential } from "./account-store.js";
-import { QuotaRecoveryError } from "./quota-failure.js";
+import { type AccountStore, credentialGeneration, parseAccountName, type StoredCredential } from "./account-store.ts";
+import { QuotaRecoveryError } from "./quota-failure.ts";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
@@ -15,8 +15,8 @@ import {
   readSharedSelection,
   type SharedSelection,
   samePoolCandidate,
-} from "./shared-selection.js";
-import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.js";
+} from "./shared-selection.ts";
+import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.ts";
 
 export type RecoveryResult =
   | { status: "ready"; revision: string; round: string }

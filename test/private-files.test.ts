@@ -11,7 +11,7 @@ import fs, {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
@@ -21,7 +21,8 @@ import {
   protectPrivatePathSync,
   readPrivateFileSync,
   writePrivateFileSync,
-} from "../src/index.js";
+} from "../src/private-files/index.ts";
+import { runtimeRequire } from "../src/runtime-dependencies.ts";
 
 const directories: string[] = [];
 function fixture() {
@@ -162,7 +163,7 @@ for (const phase of ["permissions", "write", "flush"] as const) {
     vi.resetModules();
     try {
       if (process.platform === "win32") {
-        const native = createRequire(import.meta.url)("koffi") as typeof import("koffi");
+        const native: typeof import("koffi") = runtimeRequire("koffi");
         const originalLoad = native.load.bind(native);
         const security = originalLoad("advapi32.dll");
         const kernel = originalLoad("kernel32.dll");
@@ -224,7 +225,7 @@ for (const phase of ["permissions", "write", "flush"] as const) {
           });
         syncBuiltinESMExports();
       }
-      const isolated = await import("../src/index.js");
+      const isolated = await import("../src/private-files/index.ts");
       assert.throws(
         () => isolated.writePrivateFileSync(file, "fixture credential"),
         phase === "permissions" ? /verification failed/ : /injected/,
@@ -250,7 +251,7 @@ for (const [nativeCode, code] of [
     vi.resetModules();
     try {
       if (process.platform === "win32") {
-        const native = createRequire(import.meta.url)("koffi") as typeof import("koffi");
+        const native: typeof import("koffi") = runtimeRequire("koffi");
         const originalLoad = native.load.bind(native);
         vi.spyOn(native, "load").mockImplementation(
           (...args) =>
@@ -272,7 +273,7 @@ for (const [nativeCode, code] of [
         });
         syncBuiltinESMExports();
       }
-      const isolated = await import("../src/index.js");
+      const isolated = await import("../src/private-files/index.ts");
       assert.throws(() => isolated.readPrivateFileSync(file), { code });
       assert.throws(() => isolated.protectPrivatePathSync(file), { code });
     } finally {

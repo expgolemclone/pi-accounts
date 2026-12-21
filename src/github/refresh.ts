@@ -1,10 +1,10 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { StoredCredential } from "../account-store.js";
-import type { AccountProviderId } from "../oauth.js";
-import { isOpenAIPoolProvider } from "../shared-selection.js";
-import { GitHubError, githubFiles, loginPath, parseRepo } from "./files.js";
-import { cachedCredential, claimLogin, readLogin, restoreClaimState, stringifyLogin, transferable } from "./login.js";
-import { finishPending, savePending } from "./pending.js";
+import type { StoredCredential } from "../account-store.ts";
+import type { AccountProviderId } from "../oauth.ts";
+import { isOpenAIPoolProvider } from "../shared-selection.ts";
+import { GitHubError, githubFiles, loginPath, parseRepo } from "./files.ts";
+import { cachedCredential, claimLogin, readLogin, restoreClaimState, stringifyLogin, transferable } from "./login.ts";
+import { finishPending, savePending } from "./pending.ts";
 
 const RELOGIN = "GitHub login refresh failed. Sign in again before sharing a replacement.";
 const POLL_WAIT_MS = [250, 500, 1000, 2000, 3000];

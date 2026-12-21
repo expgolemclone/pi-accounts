@@ -1,13 +1,13 @@
 import { join } from "node:path";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type AccountProviderId, SUPPORTED_PROVIDER_IDS } from "./oauth.js";
+import { type AccountProviderId, SUPPORTED_PROVIDER_IDS } from "./oauth.ts";
 import {
   type AccountStorageBackend,
   FileAccountStorageBackend,
   InMemoryAccountStorageBackend,
   type StorageLockOptions,
-} from "./storage.js";
+} from "./storage.ts";
 
 export const ACCOUNTS_FILE = "pi-accounts.json";
 const ACCOUNT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;

@@ -1,8 +1,8 @@
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { type AccountStore, defineOwnMap, getOwnCredential, type StoredCredential } from "./account-store.js";
-import { type AccountProviderAdapter, type AccountProviderId, SUPPORTED_PROVIDER_IDS } from "./oauth.js";
-import type { ProviderAccountSelections } from "./session-selection.js";
+import { type AccountStore, defineOwnMap, getOwnCredential, type StoredCredential } from "./account-store.ts";
+import { type AccountProviderAdapter, type AccountProviderId, SUPPORTED_PROVIDER_IDS } from "./oauth.ts";
+import type { ProviderAccountSelections } from "./session-selection.ts";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
@@ -11,7 +11,7 @@ import {
   type OpenAIPoolProviderId,
   readSharedSelection,
   type SharedSelection,
-} from "./shared-selection.js";
+} from "./shared-selection.ts";
 
 const LOGIN_ACTION = "Login new account";
 const DEFAULT_ACTION = "Set default account";

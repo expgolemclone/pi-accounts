@@ -1,4 +1,4 @@
-import type { AccountProviderId } from "./oauth.js";
+import type { AccountProviderId } from "./oauth.ts";
 
 // Only authoritative refresh failures qualify. An access-token error, HTTP status,
 // or a reference to one of these codes in diagnostic text is not enough.

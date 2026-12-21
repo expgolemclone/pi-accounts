@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { Model } from "@earendil-works/pi-ai";
-import { createJiti } from "jiti";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, test } from "vitest";
-import { OPENAI_QUOTA_MESSAGE } from "../src/quota-errors.js";
-import { runProbeProcess as runSourceProbe } from "../src/quota-probe.js";
+import { afterEach, beforeEach, describe, test } from "vitest";
+import { OPENAI_QUOTA_MESSAGE } from "../src/quota-errors.ts";
+import { runProbeProcess } from "../src/quota-probe.ts";
 
 const model: Model<"openai-responses"> = {
   id: "offline-fixture",
@@ -70,7 +66,7 @@ test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %
       api: "openai-codex-responses",
       baseUrl,
     };
-    assert.equal(await runSourceProbe(codexModel, { apiKey: token }, AbortSignal.timeout(30_000)), outcome);
+    assert.equal(await runProbeProcess(codexModel, { apiKey: token }, AbortSignal.timeout(30_000)), outcome);
     assert.equal(requests, 1);
     assert.equal(authorization, `Bearer ${token}`);
     assert.equal(accountId, "fixture-id");
@@ -80,9 +76,7 @@ test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %
   }
 });
 
-describe.each(["source", "bundled"])("%s probe", (mode) => {
-  let runProbeProcess = runSourceProbe;
-  let root: string | undefined;
+describe("OpenAI probe", () => {
   let server: ReturnType<typeof createServer>;
   let response: ServerResponse;
   let controller: AbortController;
@@ -90,27 +84,6 @@ describe.each(["source", "bundled"])("%s probe", (mode) => {
   let body: Record<string, unknown>;
   let authorization: string | undefined;
   let requests: number;
-
-  beforeAll(async () => {
-    if (mode === "source") return;
-    root = await mkdtemp(join(resolve("."), ".pi-accounts-build-test-probe-"));
-    // Exercise Node's node_modules TypeScript restriction, not only source execution.
-    const packageDirectory = join(root, "node_modules", "probe-fixture");
-    await mkdir(packageDirectory, { recursive: true });
-    await writeFile(join(packageDirectory, "package.json"), JSON.stringify({ type: "module" }));
-    const outputDirectory = join(packageDirectory, "dist");
-    await cp(resolve("dist"), outputDirectory, { recursive: true });
-    const chunks = join(outputDirectory, "chunks");
-    const probe = (await readdir(chunks)).find((name) => /^quota-probe-.*\.ts$/u.test(name));
-    assert.ok(probe);
-    const loaded = await createJiti(import.meta.url, { tryNative: true }).import<
-      typeof import("../src/quota-probe.js")
-    >(pathToFileURL(join(chunks, probe)).href);
-    runProbeProcess = loaded.runProbeProcess;
-  });
-  afterAll(async () => {
-    if (root) await rm(root, { recursive: true, force: true });
-  });
 
   beforeEach(async () => {
     requests = 0;

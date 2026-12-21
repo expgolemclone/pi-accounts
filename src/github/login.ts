@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { normalizeStoredCredential, parseAccountName, type StoredCredential } from "../account-store.js";
-import { isOpenAIPoolProvider, type OpenAIPoolCandidate } from "../shared-selection.js";
-import { GitHubError, type GitHubSession, githubFiles, parseLoginPath } from "./files.js";
+import { normalizeStoredCredential, parseAccountName, type StoredCredential } from "../account-store.ts";
+import { isOpenAIPoolProvider, type OpenAIPoolCandidate } from "../shared-selection.ts";
+import { GitHubError, type GitHubSession, githubFiles, parseLoginPath } from "./files.ts";
 
 const CLAIM_PREFIX = "pi-accounts-";
 const CLAIM_OWNER_RE = /^pi-accounts-[A-Za-z0-9_-]{1,100}$/;

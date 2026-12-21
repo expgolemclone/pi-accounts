@@ -1,5 +1,7 @@
-import { createParser } from "eventsource-parser";
-import type { OpenAIPoolProviderId } from "./shared-selection.js";
+import { runtimeRequire } from "./runtime-dependencies.ts";
+import type { OpenAIPoolProviderId } from "./shared-selection.ts";
+
+const { createParser }: typeof import("eventsource-parser") = runtimeRequire("eventsource-parser");
 
 export const OPENAI_QUOTA_CODE = "subscription_sharing_usage_limit_exceeded";
 export const OPENAI_WORKPLACE_QUOTA_CODE = "subscription_sharing_workplace_individual_usage_limit_exceeded";

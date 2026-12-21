@@ -7,7 +7,7 @@ import {
   defineOwn,
   getOwnCredential,
   type StoredCredential,
-} from "../account-store.js";
+} from "../account-store.ts";
 import {
   chooseOpenAIAccount,
   getPoolCredential,
@@ -17,8 +17,8 @@ import {
   removeStoredAccount,
   samePoolCandidate,
   syncPoolProviders,
-} from "../shared-selection.js";
-import { GitHubError, type GitHubRepository, type GitHubSession, githubFiles, loginPath } from "./files.js";
+} from "../shared-selection.ts";
+import { GitHubError, type GitHubRepository, type GitHubSession, githubFiles, loginPath } from "./files.ts";
 import {
   cachedCredential,
   claimLogin,
@@ -31,8 +31,8 @@ import {
   type SharedLogin,
   stringifyLogin,
   transferable,
-} from "./login.js";
-import { discardPending, finishPending, hasPending, type PendingHandoff, readPending, savePending } from "./pending.js";
+} from "./login.ts";
+import { discardPending, finishPending, hasPending, type PendingHandoff, readPending, savePending } from "./pending.ts";
 import {
   type Change,
   type ConfirmMirror,
@@ -46,7 +46,7 @@ import {
   pushChange,
   type TransferCounts,
   tally,
-} from "./transfer.js";
+} from "./transfer.ts";
 
 export async function localLogins(store: AccountStore, signal: AbortSignal): Promise<LocalLogin[]> {
   return listOpenAIPoolAccounts(await store.readAsync(signal));

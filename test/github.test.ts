@@ -25,24 +25,6 @@ import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 import { assertPrivateFile } from "./private-permissions.js";
 import { createMockContext, createMockPi } from "./support.js";
 
-vi.mock("node:child_process", async (original) => ({
-  ...(await original<object>()),
-  execFile(
-    command: string,
-    args: string[],
-    _options: unknown,
-    done: (error: unknown, result?: { stdout: string }) => void,
-  ) {
-    try {
-      assert.equal(command, "gh");
-      assert.deepEqual(args, ["auth", "token"]);
-      done(null, { stdout: "gho_test_token\n" });
-    } catch (error) {
-      done(error);
-    }
-  },
-}));
-
 isolateAccountEnvironment();
 const signal = new AbortController().signal;
 const root = getAgentDir();
@@ -161,6 +143,7 @@ function fakeGitHubFetch(input: string | URL | Request, init?: RequestInit): Pro
 
 beforeEach(() => {
   vi.stubEnv("PI_CODING_AGENT_DIR", mkdtempSync(join(root, "source-")));
+  vi.spyOn(githubFiles, "getToken").mockResolvedValue(SESSION.token);
   vi.stubGlobal("fetch", vi.fn(fakeGitHubFetch));
   repoState = { exists: false, isPrivate: true };
   injectBranchConflictOnce = false;

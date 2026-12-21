@@ -9,7 +9,7 @@ export default defineConfig({
       GIT_CONFIG_VALUE_0: "false",
     },
     hookTimeout: 30_000,
-    include: ["test/**/*.test.ts", "packages/*/test/**/*.test.ts"],
+    include: ["test/**/*.test.ts"],
     globalSetup: ["./test/vitest.global-setup.ts"],
     // Integration tests launch their own concurrent processes.
     maxWorkers: 1,

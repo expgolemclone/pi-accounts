@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { readPrivateFileSync, writePrivateFileSync } from "@expgolemclone/pi-private-files";
-import type { StoredCredential } from "../account-store.js";
-import { isOpenAIPoolProvider, type OpenAIPoolProviderId, samePoolCandidate } from "../shared-selection.js";
-import { GitHubError, type GitHubSession, githubFiles, loginPath, parseRepo } from "./files.js";
-import { type SharedLogin, stringifyLogin, transferable } from "./login.js";
+import type { StoredCredential } from "../account-store.ts";
+import { readPrivateFileSync, writePrivateFileSync } from "../private-files/index.ts";
+import { isOpenAIPoolProvider, type OpenAIPoolProviderId, samePoolCandidate } from "../shared-selection.ts";
+import { GitHubError, type GitHubSession, githubFiles, loginPath, parseRepo } from "./files.ts";
+import { type SharedLogin, stringifyLogin, transferable } from "./login.ts";
 
 export type PendingHandoff = {
   repo: string;

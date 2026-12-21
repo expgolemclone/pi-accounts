@@ -2,14 +2,14 @@ import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Api, Model, ModelAuth, ProviderStreams } from "@earendil-works/pi-ai";
 import { type ExtensionContext, getPackageDir } from "@earendil-works/pi-coding-agent";
-import { createJiti } from "jiti";
-import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.js";
-import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.js";
-import { captureQuotaEvidence, isPoolQuotaError } from "./quota-errors.js";
-import { QuotaRecoveryError } from "./quota-failure.js";
-import { isNativePoolModel } from "./quota-tracking.js";
-import { notifyRevokedLogin, refreshStoredAccountCredential } from "./runtime-auth.js";
-import type { OpenAIPoolCandidate, OpenAIPoolProviderId } from "./shared-selection.js";
+import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.ts";
+import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.ts";
+import { captureQuotaEvidence, isPoolQuotaError } from "./quota-errors.ts";
+import { QuotaRecoveryError } from "./quota-failure.ts";
+import { isNativePoolModel } from "./quota-tracking.ts";
+import { notifyRevokedLogin, refreshStoredAccountCredential } from "./runtime-auth.ts";
+import { runtimeRequire } from "./runtime-dependencies.ts";
+import type { OpenAIPoolCandidate, OpenAIPoolProviderId } from "./shared-selection.ts";
 
 const PROBE_INFERENCE_TIMEOUT_MS = 60_000;
 const PROBE_SYSTEM_PROMPT = "Reply to ping with exactly pong. Do not use tools.";
@@ -27,6 +27,7 @@ async function loadProbeModules(providerId: OpenAIPoolProviderId): Promise<Probe
   try {
     // Bundled Pi supplies virtual peer imports, not files beneath this extension.
     // Resolve public package exports from the running Node host without installing peer copies.
+    const { createJiti }: typeof import("jiti") = runtimeRequire("jiti");
     const host = createJiti(join(getPackageDir(), "package.json"));
     const aiSpecifier = toImportSpecifier(host.esmResolve("@earendil-works/pi-ai"));
     const apiModuleId =

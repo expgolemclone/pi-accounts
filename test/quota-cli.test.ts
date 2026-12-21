@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, test } from "vitest";
+import { stageExtension } from "./support.ts";
 
 let directory: string;
 let child: ChildProcess;
@@ -47,17 +48,7 @@ const server = createServer((request, response) => {
 
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "accounts-cli-probe-"));
-  const root = fileURLToPath(new URL("../", import.meta.url));
-  const packageRoot = root;
-  const staged = join(directory, "extension");
-  await cp(join(packageRoot, "dist"), join(staged, "dist"), { recursive: true });
-  const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
-  for (const name of Object.keys(manifest.dependencies)) {
-    const target = join(staged, "node_modules", name);
-    await mkdir(resolve(target, ".."), { recursive: true });
-    await symlink(join(root, "node_modules", name), target, "junction");
-  }
-  await assert.rejects(access(join(staged, "node_modules/@earendil-works")), { code: "ENOENT" });
+  const staged = await stageExtension(join(directory, "agent"));
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const address = server.address();
   assert.ok(address && typeof address !== "string");
@@ -73,13 +64,11 @@ beforeAll(async () => {
     contextWindow: 8192,
     maxTokens: 32,
   };
-  const chunks = join(staged, "dist/chunks");
-  const probe = (await readdir(chunks)).find((name) => /^quota-probe-.*\.ts$/u.test(name));
-  assert.ok(probe);
+  const probe = join(staged, "src/quota-probe.ts");
   const extension = join(directory, "fixture.ts");
   await writeFile(
     extension,
-    `import {runProbeProcess} from ${JSON.stringify(pathToFileURL(join(chunks, probe)).href)};
+    `import {runProbeProcess} from ${JSON.stringify(pathToFileURL(probe).href)};
 export default function(pi) {
   const requested = new Promise(resolve => process.once('message', resolve));
   pi.on('session_start', () => process.send({kind:'ready'}));
@@ -113,7 +102,7 @@ export default function(pi) {
     ],
     {
       cwd: directory,
-      env: { ...process.env, PI_CODING_AGENT_DIR: join(directory, "agent") },
+      env: { ...process.env, PI_CODING_AGENT_DIR: join(directory, "agent"), PI_OFFLINE: "1" },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
       windowsHide: true,
     },
@@ -156,7 +145,7 @@ afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-test("bundled CLI runs the generated isolated probe without extension-local Pi peers", async () => {
+test("bundled CLI runs the source probe without extension-local Pi peers", async () => {
   respond();
   assert.deepEqual({ result: await result, requests }, { result: "pong", requests: 1 });
   const [code] = await closed;

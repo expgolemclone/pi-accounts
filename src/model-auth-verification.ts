@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AccountProviderAdapter } from "./oauth.js";
+import type { AccountProviderAdapter } from "./oauth.ts";
 
 export class EffectiveAuthConflictError extends Error {}
 
