@@ -13,12 +13,14 @@ const BRANCH_RETRY_BASE_MS = 100;
 
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
-const LOGIN_PATH_RE = /^accounts\/(openai|openai-codex)\/([A-Za-z0-9._-]{1,64})\.json$/;
+const LOGIN_PATH_RE = /^accounts\/([^/]+)\/([^/]*)\.json$/;
 
 export type GitHubSession = {
   repo: string;
   token: string;
 };
+
+export type GitHubRepository = GitHubSession & { exists: boolean };
 
 export type RemoteLoginEntry = {
   path: string;
@@ -67,11 +69,10 @@ export function loginPath(provider: OpenAIPoolProviderId, account: string): stri
 export function parseLoginPath(path: string): { provider: OpenAIPoolProviderId; account: string } | undefined {
   const match = LOGIN_PATH_RE.exec(path);
   if (!match) return undefined;
-  const provider = match[1];
-  const account = match[2];
-  if (!provider || !account || !isOpenAIPoolProvider(provider)) return undefined;
-  const parsed = parseAccountName(account);
-  if (!parsed.ok || parsed.name !== account || /^(--)?default$/i.test(account)) return undefined;
+  const [, provider, account] = match;
+  if (!isOpenAIPoolProvider(provider)) return undefined;
+  // A malformed login in a managed directory is not evidence that the directory is empty.
+  if (loginPath(provider, account) !== path) throw new GitHubError("Invalid GitHub login path.");
   return { provider, account };
 }
 
@@ -143,7 +144,10 @@ async function apiRequest(
     throw new GitHubError("GitHub file or repository not found.", "notFound");
   }
   if (response.status === 409) {
-    throw new GitHubError("GitHub write conflict.", "conflict");
+    throw new GitHubError(
+      method === "GET" ? "Could not read the GitHub repository." : "GitHub write conflict.",
+      "conflict",
+    );
   }
   if (response.status === 422) {
     throw new GitHubError("GitHub write rejected.", "alreadyExists");
@@ -154,6 +158,9 @@ async function apiRequest(
 function assertPrivateRepo(data: unknown, repo: string): void {
   if (!isRecord(data) || data.private !== true) {
     throw new GitHubError(`Refusing to use non-private GitHub repository "${repo}".`);
+  }
+  if (typeof data.full_name !== "string" || data.full_name.toLowerCase() !== repo.toLowerCase()) {
+    throw new GitHubError("GitHub repository name changed. Check the destination and retry.");
   }
 }
 
@@ -197,79 +204,62 @@ export const githubFiles = {
     }
   },
 
-  async verifyPrivateRepo(repoInput: string, signal?: AbortSignal): Promise<GitHubSession> {
-    const repo = parseRepo(repoInput);
-    const token = await githubFiles.getToken(signal);
+  async verifyPrivateRepo({ repo, token }: GitHubSession, signal?: AbortSignal): Promise<void> {
     const { data } = await apiRequest(token, "GET", `/repos/${repo}`, undefined, signal);
     assertPrivateRepo(data, repo);
-    return { repo, token };
   },
 
-  async resolveRepo(options: { createIfMissing: boolean }, signal?: AbortSignal): Promise<GitHubSession | undefined> {
+  async resolveRepo(signal?: AbortSignal): Promise<GitHubRepository> {
     const token = await githubFiles.getToken(signal);
     const { data: user } = await apiRequest(token, "GET", "/user", undefined, signal);
     const login = isRecord(user) && typeof user.login === "string" ? user.login : "";
     if (!OWNER_RE.test(login)) throw new GitHubError("Could not identify the authenticated GitHub user.");
     const repo = `${login}/${DEFAULT_REPO_NAME}`;
     try {
-      const { data } = await apiRequest(token, "GET", `/repos/${repo}`, undefined, signal);
-      assertPrivateRepo(data, repo);
-      return { repo, token };
+      await githubFiles.verifyPrivateRepo({ repo, token }, signal);
+      return { repo, token, exists: true };
     } catch (error) {
-      if (!(error instanceof GitHubError) || error.reason !== "notFound") throw error;
-      if (!options.createIfMissing) return undefined;
-    }
-    try {
-      const { data } = await apiRequest(
-        token,
-        "POST",
-        "/user/repos",
-        {
-          name: DEFAULT_REPO_NAME,
-          private: true,
-          auto_init: true,
-          description: "Private shared OAuth logins for pi-accounts",
-        },
-        signal,
-      );
-      assertPrivateRepo(data, repo);
-      return { repo, token };
-    } catch (error) {
-      if (!(error instanceof GitHubError) || error.reason !== "alreadyExists") throw error;
-      const { data } = await apiRequest(token, "GET", `/repos/${repo}`, undefined, signal);
-      assertPrivateRepo(data, repo);
-      return { repo, token };
+      if (error instanceof GitHubError && error.reason === "notFound") return { repo, token, exists: false };
+      throw error;
     }
   },
 
+  async createRepo({ repo, token }: GitHubSession, signal?: AbortSignal): Promise<void> {
+    const { data } = await apiRequest(
+      token,
+      "POST",
+      "/user/repos",
+      {
+        name: DEFAULT_REPO_NAME,
+        private: true,
+        auto_init: true,
+        description: "Private shared OAuth logins for pi-accounts",
+      },
+      signal,
+    );
+    assertPrivateRepo(data, repo);
+  },
+
   async list(session: GitHubSession, signal?: AbortSignal): Promise<RemoteLoginEntry[]> {
-    let data: unknown;
-    try {
-      ({ data } = await apiRequest(
-        session.token,
-        "GET",
-        `/repos/${session.repo}/git/trees/HEAD?recursive=1`,
-        undefined,
-        signal,
-      ));
-    } catch (error) {
-      // GitHub returns 404 or 409 ("Git Repository is empty.") when no commits exist yet.
-      if (error instanceof GitHubError && (error.reason === "notFound" || error.reason === "conflict")) return [];
-      throw error;
-    }
-    if (!isRecord(data) || !Array.isArray(data.tree)) {
-      throw new GitHubError("Invalid GitHub repository listing.");
-    }
-    if (data.truncated === true) {
-      throw new GitHubError("GitHub sync repository tree is too large.");
+    // Only a complete tree can prove a login is absent. In particular, never turn a 404 or 409 into an empty mirror.
+    const { data } = await apiRequest(
+      session.token,
+      "GET",
+      `/repos/${session.repo}/git/trees/HEAD?recursive=1`,
+      undefined,
+      signal,
+    );
+    if (!isRecord(data) || !Array.isArray(data.tree) || data.truncated !== false) {
+      throw new GitHubError("Incomplete GitHub repository listing.");
     }
     const entries: RemoteLoginEntry[] = [];
     for (const item of data.tree) {
-      if (!isRecord(item) || item.type !== "blob" || typeof item.path !== "string" || typeof item.sha !== "string") {
-        continue;
+      if (!isRecord(item) || typeof item.path !== "string" || !item.path || typeof item.sha !== "string" || !item.sha) {
+        throw new GitHubError("Invalid GitHub repository entry.");
       }
       const parsed = parseLoginPath(item.path);
       if (!parsed) continue;
+      if (item.type !== "blob") throw new GitHubError("Invalid GitHub login entry.");
       entries.push({ path: item.path, sha: item.sha, provider: parsed.provider, account: parsed.account });
     }
     return entries;

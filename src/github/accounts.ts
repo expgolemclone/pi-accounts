@@ -12,12 +12,13 @@ import {
   chooseOpenAIAccount,
   getPoolCredential,
   listOpenAIPoolAccounts,
-  type OpenAIPoolCandidate,
   poolCandidateKey,
   readSharedSelection,
+  removeStoredAccount,
+  samePoolCandidate,
   syncPoolProviders,
 } from "../shared-selection.js";
-import { GitHubError, type GitHubSession, githubFiles, loginPath } from "./files.js";
+import { GitHubError, type GitHubRepository, type GitHubSession, githubFiles, loginPath } from "./files.js";
 import {
   cachedCredential,
   claimLogin,
@@ -32,8 +33,20 @@ import {
   transferable,
 } from "./login.js";
 import { discardPending, finishPending, hasPending, type PendingHandoff, readPending, savePending } from "./pending.js";
-
-export type LocalLogin = OpenAIPoolCandidate & { credential: StoredCredential };
+import {
+  type Change,
+  type ConfirmMirror,
+  checkHandoffs,
+  checkLocal,
+  checkRemote,
+  type LocalLogin,
+  mirrorPreview,
+  planTransfer,
+  pullChange,
+  pushChange,
+  type TransferCounts,
+  tally,
+} from "./transfer.js";
 
 export async function localLogins(store: AccountStore, signal: AbortSignal): Promise<LocalLogin[]> {
   return listOpenAIPoolAccounts(await store.readAsync(signal));
@@ -61,14 +74,6 @@ export async function sharedLogins(session: GitHubSession, signal: AbortSignal):
   });
 }
 
-export type TransferCounts = { added: number; updated: number; unchanged: number; conflicts: number };
-
-function tally(results: Array<keyof TransferCounts>): TransferCounts {
-  const counts = { added: 0, updated: 0, unchanged: 0, conflicts: 0 };
-  for (const result of results) counts[result]++;
-  return counts;
-}
-
 function linkedCredential(repo: string, credential: StoredCredential): StoredCredential {
   return { ...cachedCredential(repo, credential), piAccountsGeneration: randomUUID() };
 }
@@ -86,16 +91,16 @@ async function linkLocal(
   signal: AbortSignal,
   pending?: PendingHandoff,
   cleanup?: LocalLinkCleanup,
-): Promise<void> {
+): Promise<LocalLogin> {
   const { provider, account, credential } = login;
   const linked = linkedCredential(session.repo, credential);
   let saved = false;
   try {
-    await store.updateProviderAsync(
+    const updated = await store.updateProviderAsync(
       provider,
       async (state) => {
         if (!isDeepStrictEqual(getOwnCredential(state.accounts, account), credential)) {
-          throw new GitHubError("Local login changed during upload. Retry sharing.");
+          throw new GitHubError("Local login changed during push. Retry sharing.");
         }
         if (pending) {
           savePending(pending);
@@ -106,6 +111,7 @@ async function linkLocal(
       signal,
       { commitAfterLock: true },
     );
+    return { provider, account, credential: updated.accounts[account] };
   } catch (error) {
     // A lock error may arrive after the atomic rename. Keep the claim for a committed handoff.
     if (credentialGeneration(getPoolCredential(store.readSnapshot(), login)) !== linked.piAccountsGeneration) {
@@ -122,7 +128,7 @@ async function linkLocal(
   }
 }
 
-async function finishUpload(
+async function finishPush(
   session: GitHubSession,
   store: AccountStore,
   login: SharedLogin,
@@ -137,13 +143,11 @@ async function finishUpload(
       !local ||
       (local.refresh ? !isDeepStrictEqual(local, selected?.credential) : local.piAccountsGitHub !== session.repo)
     ) {
-      throw new GitHubError("Local login changed during upload. Retry sharing.");
+      throw new GitHubError("Local login changed during push. Retry sharing.");
     }
     const current = await readLogin(session, path);
-    if (poolCandidateKey(current) !== poolCandidateKey(login) || current.credential.accountId !== local.accountId) {
-      throw new GitHubError("GitHub login mismatch.");
-    }
-    latest = await finishPending(session, current);
+    if (!samePoolCandidate(current, login)) throw new GitHubError("GitHub login mismatch.");
+    latest = await finishPending(session, current, local);
     // A later sign-in may already be waiting to replace this grant. Never discard it.
     if (local.refresh || matchesCache(local, latest.credential)) return state;
     return {
@@ -159,186 +163,206 @@ function restoredGeneration(login: SharedLogin): string | undefined {
   return `github:${login.repo}:${login.path}:${login.claim.owner}`;
 }
 
-async function updateSharedLogin(
+async function stagePush(
   session: GitHubSession,
-  store: AccountStore,
   login: LocalLogin,
-  remote: SharedLogin,
+  remote: SharedLogin | undefined,
+  grant: StoredCredential,
   signal: AbortSignal,
-): Promise<keyof TransferCounts> {
-  const { provider, account, credential } = login;
-  const reference = credential.piAccountsGitHub;
-  if (
-    (reference !== undefined && reference !== session.repo) ||
-    credential.accountId !== remote.credential.accountId ||
-    (restoredGeneration(remote) !== undefined && credentialGeneration(credential) === restoredGeneration(remote))
-  ) {
-    return "conflicts";
+): Promise<LocalLinkCleanup | undefined> {
+  if (remote) {
+    const claimed = await claimLogin(session, remote, signal);
+    return claimed && { kind: "claimed", claimed, previousClaim: remote.claim };
   }
-
-  if (hasPending(session.repo, provider, account)) {
-    // A crash before the local rename can leave the staged token in both private files.
-    const sameGrant = Boolean(
-      credential.refresh && readPending(session.repo, provider, account)?.credential.refresh === credential.refresh,
-    );
-    if (sameGrant) await linkLocal(session, store, login, signal);
-    remote = await finishUpload(session, store, remote, login);
-    if (sameGrant || !credential.refresh) return "updated";
-  }
-  // Linked PCs hold only an access cache. It is never a source for a GitHub write.
-  if (reference === session.repo && !credential.refresh) return remote.claim ? "conflicts" : "unchanged";
-
-  const grant = transferable(credential);
-  if (remote.claim?.kind === "active") return "conflicts";
-  if (remote.claim?.kind === "blocked" && grant.refresh === remote.credential.refresh) return "conflicts";
-  if (!remote.claim && isDeepStrictEqual(grant, remote.credential)) {
-    await linkLocal(session, store, login, signal);
-    return "unchanged";
-  }
-
-  signal.throwIfAborted();
-  const claimed = await claimLogin(session, remote, signal);
-  if (!claimed) return "conflicts";
-  const pending: PendingHandoff = {
+  const { provider, account } = login;
+  const path = loginPath(provider, account);
+  const owner = newClaimOwner();
+  const staged = {
     repo: session.repo,
-    path: claimed.path,
-    owner: claimed.claim.owner,
+    path,
     provider,
     account,
     credential: grant,
+    claim: { owner, kind: "active" as const },
   };
-  await linkLocal(session, store, login, signal, pending, {
-    kind: "claimed",
-    claimed,
-    previousClaim: remote.claim,
-  });
-  await finishUpload(session, store, claimed);
-  return "updated";
+  try {
+    const { sha } = await githubFiles.create(session, path, stringifyLogin(staged), "share login", signal);
+    return { kind: "created", claimed: { ...staged, sha } };
+  } catch (error) {
+    if (error instanceof GitHubError && error.reason === "alreadyExists") return undefined;
+    await readLogin(session, path)
+      .then(async (current) => {
+        if (current.claim?.owner === owner) await githubFiles.remove(session, path, current.sha, "abort share");
+      })
+      .catch(() => undefined);
+    throw error;
+  }
 }
 
-export async function shareLogins(
-  session: GitHubSession,
+const PUSH_CONFLICT = "GitHub login changed during push. No logins deleted. Retry mirroring.";
+
+export async function pushLogins(
+  session: GitHubRepository,
   store: AccountStore,
   selected: LocalLogin[],
   signal: AbortSignal,
-): Promise<TransferCounts> {
-  const remoteByKey = new Map((await sharedLogins(session, signal)).map((login) => [poolCandidateKey(login), login]));
+  confirmMirror?: ConfirmMirror,
+): Promise<TransferCounts | undefined> {
+  const remote = session.exists ? await sharedLogins(session, signal) : [];
+  const plan = planTransfer(selected, remote, (item, existing) =>
+    pushChange(session.repo, item, existing, Boolean(confirmMirror)),
+  );
   signal.throwIfAborted();
+  if (confirmMirror) {
+    checkHandoffs(session.repo, selected, remote);
+    if (!(await confirmMirror(mirrorPreview(plan)))) return;
+    signal.throwIfAborted();
+    if (session.exists) {
+      await githubFiles.verifyPrivateRepo(session, signal);
+      await checkRemote(session, remote, signal);
+    }
+    checkLocal(await localLogins(store, signal), selected);
+    checkHandoffs(session.repo, selected, remote);
+  }
+  if (!session.exists && plan.steps.some(({ change }) => change === "added")) {
+    await githubFiles.createRepo(session, signal);
+  }
 
   // Sequential writes avoid self-inflicted branch-head 409 conflicts on the default branch.
-  const results: Array<keyof TransferCounts> = [];
-  for (const login of selected) {
+  const results: Change[] = [];
+  const linked: LocalLogin[] = [];
+  const kept: SharedLogin[] = [];
+  for (const step of plan.steps) {
     signal.throwIfAborted();
+    const { item: login } = step;
     const { provider, account, credential } = login;
-    const remote = remoteByKey.get(poolCandidateKey(login));
-    if (remote) {
-      results.push(await updateSharedLogin(session, store, login, remote, signal));
+    let { existing, change } = step;
+    if (!confirmMirror && existing && change !== "conflicts" && hasPending(session.repo, provider, account)) {
+      // A crash before the local rename can leave the staged token in both private files.
+      const sameGrant = Boolean(
+        credential.refresh && readPending(session.repo, provider, account)?.credential.refresh === credential.refresh,
+      );
+      if (sameGrant) await linkLocal(session, store, login, signal);
+      existing = await finishPush(session, store, existing, login);
+      if (sameGrant || !credential.refresh) {
+        results.push("updated");
+        continue;
+      }
+      change = pushChange(session.repo, login, existing, false);
+    }
+    if (change === "conflicts") {
+      results.push(change);
       continue;
     }
-    if (credential.piAccountsGitHub !== undefined) {
+    if (change === "unchanged" && existing) {
+      linked.push(credential.refresh ? await linkLocal(session, store, login, signal) : login);
+      kept.push(existing);
+      results.push(change);
+      continue;
+    }
+
+    const grant = transferable(credential);
+    const staged = await stagePush(session, login, existing, grant, signal);
+    if (!staged) {
+      if (confirmMirror) throw new GitHubError(PUSH_CONFLICT);
       results.push("conflicts");
       continue;
     }
-    const grant = transferable(credential);
-    const path = loginPath(provider, account);
-    const owner = newClaimOwner();
-    const stagedPayload = {
-      repo: session.repo,
-      path,
-      provider,
-      account,
-      credential: grant,
-      claim: { owner, kind: "active" as const },
-    };
-    let createdSha: string;
-    try {
-      ({ sha: createdSha } = await githubFiles.create(
-        session,
-        path,
-        stringifyLogin(stagedPayload),
-        "share login",
-        signal,
-      ));
-    } catch (error) {
-      if (error instanceof GitHubError && error.reason === "alreadyExists") {
-        results.push("conflicts");
-        continue;
-      }
-      await readLogin(session, path)
-        .then(async (current) => {
-          if (current.claim?.owner === owner) {
-            await githubFiles.remove(session, path, current.sha, "abort share");
-          }
-        })
-        .catch(() => undefined);
-      throw error;
-    }
-    const claimed: SharedLogin & { claim: LoginClaim } = { ...stagedPayload, sha: createdSha };
+    const { claimed } = staged;
     const pending: PendingHandoff = {
       repo: session.repo,
-      path,
-      owner,
+      path: claimed.path,
+      owner: claimed.claim.owner,
       provider,
       account,
       credential: grant,
     };
-    await linkLocal(session, store, login, signal, pending, { kind: "created", claimed });
-    await finishUpload(session, store, claimed);
-    results.push("added");
+    linked.push(await linkLocal(session, store, login, signal, pending, staged));
+    const latest = await finishPush(session, store, claimed);
+    if (confirmMirror && (latest.claim || !isDeepStrictEqual(latest.credential, grant))) {
+      throw new GitHubError(PUSH_CONFLICT);
+    }
+    kept.push(latest);
+    results.push(change);
   }
-  return tally(results);
+  if (!confirmMirror) return tally(results);
+  if (plan.extra.length) {
+    // These are remote-only grants. A conditional delete protects them from concurrent rotation without
+    // first publishing a claim which no PC could recover if this process exited.
+    const expected = [...kept, ...plan.extra];
+    await checkRemote(session, expected, signal);
+    checkLocal(await localLogins(store, signal), linked);
+    checkHandoffs(session.repo, linked, expected);
+    await deleteLogins(session, plan.extra, { signal });
+  }
+  if (plan.extra.length || results.includes("added") || results.includes("updated")) {
+    await checkRemote(session, kept, signal);
+    checkLocal(await localLogins(store, signal), linked);
+  }
+  return tally(results, plan.extra.length);
 }
 
-export async function linkLogins(
+export async function pullLogins(
   session: GitHubSession,
   store: AccountStore,
   logins: SharedLogin[],
   signal: AbortSignal,
-): Promise<TransferCounts> {
-  let results: Array<keyof TransferCounts> = [];
+  confirmMirror?: ConfirmMirror,
+): Promise<TransferCounts | undefined> {
+  const planFor = (local: LocalLogin[]) =>
+    planTransfer(logins, local, (item, existing) => pullChange(session.repo, item, existing, Boolean(confirmMirror)));
+  let mirror: { local: LocalLogin[]; plan: ReturnType<typeof planFor> } | undefined;
+  if (confirmMirror) {
+    const local = await localLogins(store, signal);
+    checkHandoffs(session.repo, local, logins);
+    const plan = planFor(local);
+    if (!(await confirmMirror(mirrorPreview(plan)))) return;
+    await githubFiles.verifyPrivateRepo(session, signal);
+    mirror = { local, plan };
+  }
+  let counts: TransferCounts | undefined;
   await store.updateAsync(async (data) => {
-    const hadPoolAccounts = listOpenAIPoolAccounts(data).length > 0;
-    results = await inReadBatches(logins, async (login): Promise<keyof TransferCounts> => {
+    const local = listOpenAIPoolAccounts(data);
+    if (mirror) {
+      checkLocal(local, mirror.local);
+      await checkRemote(session, logins, signal);
+      checkHandoffs(session.repo, local, logins);
+    }
+    const { steps, extra } = mirror?.plan ?? planFor(local);
+    const selection = readSharedSelection(data);
+    let replacedSelection = false;
+    const results = await inReadBatches(steps, async ({ item: login, existing, change }): Promise<Change> => {
       signal.throwIfAborted();
+      if (change === "conflicts" || change === "unchanged") return change;
       const { provider, account, credential, path } = login;
-      const existing = getPoolCredential(data, login);
-      if (
-        login.claim ||
-        hasPending(session.repo, provider, account) ||
-        (existing &&
-          (existing.piAccountsGitHub !== session.repo ||
-            existing.refresh ||
-            existing.accountId !== credential.accountId))
-      ) {
-        return "conflicts";
-      }
-      if (existing) {
-        if (matchesCache(existing, credential)) return "unchanged";
-        // The listing may predate a token rotation that completed while waiting for this lock.
-        if ((await readLogin(session, path, signal)).sha !== login.sha) return "conflicts";
-      }
+      // A normal pull has no mirror-wide SHA check. Do not roll back a rotation completed while waiting for the lock.
+      if (!mirror && existing && (await readLogin(session, path, signal)).sha !== login.sha) return "conflicts";
       const state = data.providers[provider] ?? { accounts: {} };
       data.providers[provider] = {
         ...state,
         accounts: defineOwn(state.accounts, account, linkedCredential(session.repo, credential)),
       };
-      return existing ? "updated" : "added";
+      if (samePoolCandidate(selection, login)) replacedSelection = true;
+      return change;
     });
-    if (!hadPoolAccounts && results.includes("added")) {
-      const currentSelection = readSharedSelection(data);
-      if (!currentSelection || currentSelection.account === null) {
-        const chosen = chooseOpenAIAccount(data);
-        if (chosen) {
-          return syncPoolProviders(data, { ...chosen, revision: randomUUID() }, true);
-        }
-      }
+    if (mirror) {
+      // Add replacements first so a removed selection can move directly to a newly linked login.
+      for (const { provider, account } of extra) data = removeStoredAccount(data, provider, account).data;
+    }
+    counts = tally(results, mirror ? extra.length : 0);
+    if (selection && replacedSelection) {
+      return syncPoolProviders(data, { ...selection, revision: randomUUID() }, true);
+    }
+    if (!local.length && results.includes("added") && (!selection || selection.account === null)) {
+      const chosen = chooseOpenAIAccount(data);
+      if (chosen) return syncPoolProviders(data, { ...chosen, revision: randomUUID() }, true);
     }
     return data;
   }, signal);
-  return tally(results);
+  return counts;
 }
 
-export async function stopSharing(
+export async function unshareLogins(
   session: GitHubSession,
   store: AccountStore,
   logins: SharedLogin[],
@@ -364,8 +388,8 @@ export async function stopSharing(
         continue;
       }
       if (isRestored(snapshot, login)) {
-        const fresh = await readLogin(session, login.path, signal);
-        toDelete.push(fresh);
+        // Retry only the claim we observed, never a newer login written at the same path.
+        toDelete.push(login);
         continue;
       }
       if (login.claim?.kind === "active") {
@@ -416,30 +440,39 @@ export async function stopSharing(
   }
 
   // Once the local transfer is committed, finish even if the calling UI closes.
-  const acquiredByPath = new Map(acquired.map((item) => [item.path, item]));
+  const release = new Map(acquired.filter((item) => !isRestored(committed, item)).map((item) => [item.path, item]));
+  await deleteLogins(session, toDelete, { restored, release });
+  return { deleted: toDelete.length, restored };
+}
+
+async function deleteLogins(
+  session: GitHubSession,
+  logins: SharedLogin[],
+  options: { signal: AbortSignal } | { restored: number; release: Map<string, SharedLogin & { claim: LoginClaim }> },
+) {
+  const signal = "signal" in options ? options.signal : undefined;
   const uncertain: SharedLogin[] = [];
-  for (const item of toDelete) {
+  let attempted = 0;
+  for (const item of logins) {
+    signal?.throwIfAborted();
+    attempted++;
     try {
-      await githubFiles.remove(session, item.path, item.sha, "delete shared login");
+      await githubFiles.remove(session, item.path, item.sha, "delete shared login", signal);
     } catch {
       uncertain.push(item);
-      const claimed = acquiredByPath.get(item.path);
-      if (claimed && !isRestored(committed, claimed)) {
-        await restoreClaimState(session, claimed, undefined).catch(() => undefined);
-      }
+      // A mirror has no grants to restore; stop pruning at the first unconfirmed deletion.
+      if ("signal" in options) break;
+      const claimed = options.release.get(item.path);
+      if (claimed) await restoreClaimState(session, claimed, undefined).catch(() => undefined);
     }
   }
 
   // A missing acknowledgement is not necessarily a failed deletion.
-  let deleted = toDelete.length;
-  if (uncertain.length) {
-    const remaining = new Set((await githubFiles.list(session)).map((entry) => entry.path));
-    for (const item of uncertain) if (remaining.has(item.path)) deleted--;
-    if (deleted !== toDelete.length) {
-      throw new GitHubError(
-        `Deleted ${deleted} of ${toDelete.length} from GitHub. Restored ${restored} locally. Retry on this PC.`,
-      );
-    }
+  if (!uncertain.length) return;
+  const remaining = new Set((await githubFiles.list(session, signal)).map((entry) => entry.path));
+  const deleted = attempted - uncertain.filter((item) => remaining.has(item.path)).length;
+  if (deleted !== logins.length) {
+    const detail = "restored" in options ? ` Restored ${options.restored} locally.` : "";
+    throw new GitHubError(`Deleted ${deleted} of ${logins.length} from GitHub.${detail} Retry on this PC.`);
   }
-  return { deleted, restored };
 }

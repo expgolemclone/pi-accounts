@@ -84,19 +84,23 @@ export function discardPending(repo: string, provider: OpenAIPoolProviderId, acc
   rmSync(pendingPath(repo, provider, account), { force: true });
 }
 
-// Both token rotation and explicit upload/re-login transfer a single-use grant. Call under the
+// Both token rotation and explicit push/re-login transfer a single-use grant. Call under the
 // local account lock using a fresh GitHub read on retry, never a stale listing.
 export async function finishPending(
   session: GitHubSession,
   current: SharedLogin,
-  signal?: AbortSignal,
+  local?: StoredCredential,
 ): Promise<SharedLogin> {
   const pending = readPending(session.repo, current.provider, current.account);
+  const ownsClaim = pending && current.claim?.owner === pending.owner;
+  // A mirror can replace another account ID. Only our own staged grant may supersede the ID on GitHub.
+  const grant = ownsClaim ? pending.credential : current.credential;
+  if (local && grant.accountId !== local.accountId) throw new GitHubError("GitHub login mismatch.");
   if (!pending) return current;
   if (current.repo !== pending.repo || current.path !== pending.path || !samePoolCandidate(current, pending)) {
     throw new GitHubError("GitHub login mismatch.");
   }
-  if (current.claim?.owner === pending.owner) {
+  if (ownsClaim) {
     const committed: SharedLogin = {
       repo: current.repo,
       path: current.path,
@@ -112,7 +116,6 @@ export async function finishPending(
         current.sha,
         stringifyLogin(committed),
         "update login",
-        signal,
       );
       current = { ...committed, sha };
     } catch {

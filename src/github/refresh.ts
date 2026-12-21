@@ -20,7 +20,8 @@ export async function refreshGitHubAccount(
   if (!isOpenAIPoolProvider(provider)) throw new GitHubError("GitHub login mismatch.");
   const repo = parseRepo(reference);
   const path = loginPath(provider, account);
-  const session = await githubFiles.verifyPrivateRepo(repo);
+  const session = { repo, token: await githubFiles.getToken() };
+  await githubFiles.verifyPrivateRepo(session);
   const readCurrent = () => readLogin(session, path);
 
   const current = await finishPending(session, await readCurrent());

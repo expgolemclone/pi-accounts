@@ -816,7 +816,7 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Manage OAuth accounts. Use /accounts github to share OpenAI logins via GitHub.",
+    description: "Manage OAuth accounts. Use /accounts github to push, pull or unshare OpenAI logins.",
     getArgumentCompletions: completeGitHubCommand,
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
@@ -833,6 +833,7 @@ function createAccountCommand(
             !hasEnvironmentSelection(owner) &&
             readSharedSelectionSnapshot(store) !== previousRevision
           ) {
+            cancelOpenAIRequests(owner);
             for (const poolProvider of openaiPoolProviders) {
               await syncProvider(poolProvider.id, ctx, owner, menuOwner.signal);
               if (!menuOwner.isCurrent()) break;
@@ -904,7 +905,7 @@ async function loginAccount(
       "Replace account",
       existing.piAccountsGitHub === undefined
         ? `${adapter.displayName} account "${parsed.name}" already exists. Replace it?`
-        : `Replace "${parsed.name}" on this PC? Run /accounts github upload to update the shared login.`,
+        : `Replace "${parsed.name}" on this PC? Run /accounts github push to update the shared login.`,
     );
     if (!confirmed || !isCurrent()) return;
   }
