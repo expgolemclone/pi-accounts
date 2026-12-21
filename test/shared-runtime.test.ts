@@ -21,29 +21,10 @@ import { probeAccount } from "../src/quota-probe.js";
 import { QuotaRecovery } from "../src/quota-recovery.js";
 import { OpenAISelection } from "../src/shared-selection.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
+import { completed, streamed } from "./fixtures/openai-stream.js";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 
 isolateAccountEnvironment();
-function completed(text: string) {
-  const item = {
-    type: "message",
-    id: "offline-message",
-    role: "assistant",
-    status: "completed",
-    content: [{ type: "output_text", text, annotations: [] }],
-  };
-  const events = [
-    { type: "response.created", response: { id: "offline-response" } },
-    { type: "response.output_item.done", output_index: 0, item },
-    { type: "response.completed", response: { id: "offline-response", status: "completed", output: [item] } },
-  ];
-  return streamed(events);
-}
-function streamed(events: Array<{ type: string; [key: string]: unknown }>) {
-  return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-    headers: { "content-type": "text/event-stream" },
-  });
-}
 function toolCall() {
   const item = {
     type: "function_call",
@@ -628,6 +609,38 @@ test.each([
   });
 });
 
+test("a temporary provider error and a wrong reply recover without user input or replaying the failed login", async () => {
+  const requests: string[] = [];
+  const probes: string[] = [];
+  const h = await fixture(
+    async (input, init) => {
+      const request = new Request(input, init);
+      const name = request.headers.get("authorization")?.replace("Bearer offline-", "") ?? "";
+      const body = await request.text();
+      if (body.includes('"ping"')) {
+        probes.push(name);
+        assert.doesNotMatch(body, /original work/);
+        if (name === "b") return completed(probes.filter((key) => key === name).length === 1 ? "not pong" : "pong");
+        if (name === "c") return new Response("unavailable", { status: 503 });
+      } else {
+        requests.push(name);
+        if (name === "b") return completed("recovered automatically");
+      }
+      return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
+    },
+    probeAccount,
+    undefined,
+    ["a", "b", "c"],
+  );
+  await use(h, async ({ session, manager }) => {
+    await session.prompt("original work");
+    assert.deepEqual(probes.sort(), ["a", "b", "b", "c", "c"]);
+    assert.deepEqual(requests, ["a", "b"]);
+    assert.equal(session.getLastAssistantText(), "recovered automatically");
+    assert.equal(manager.getEntries().filter((entry) => entry.type === "custom_message").length, 1);
+  });
+});
+
 test("new input retries a stopped recovery immediately without reload or account switching", async () => {
   let probes = 0;
   let requests = 0;
@@ -957,32 +970,30 @@ test("a settled non-quota failure discards the sweep before an independent idle 
   });
 });
 
-test("a single saved account gets a ping but its pong cannot cause a retry loop", async () => {
+test.each([true, false])("a reconfirmed original login can resume only once; success=%s", async (recovers) => {
   let requests = 0;
-  const probes: string[] = [];
+  let probes = 0;
   const h = await fixture(
     async () => {
-      if (++requests === 1)
-        return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
-      return completed("available again");
+      if (++requests === 2 && recovers) return completed("available again");
+      return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
     },
-    async (_store, _adapters, _ctx, _model, candidate) => {
-      probes.push(candidate.account);
+    async () => {
+      probes++;
       return "pong";
     },
+    undefined,
+    ["a"],
   );
-  await use(h, async ({ session, store }) => {
-    await store.updateProvider("openai", (state) => {
-      assert.ok(state.accounts.a);
-      return { ...state, accounts: { a: state.accounts.a } };
-    });
+  await use(h, async ({ session, manager }) => {
     await session.prompt("limited request");
-    assert.deepEqual(probes, ["a"]);
-    assert.equal(requests, 1);
-    await session.prompt("new request");
     assert.equal(requests, 2);
-    assert.deepEqual(probes, ["a"]);
-    assert.equal(session.getLastAssistantText(), "available again");
+    assert.equal(probes, recovers ? 2 : 3);
+    assert.equal(session.isIdle, true);
+    const messages = manager.getEntries().filter((entry) => entry.type === "custom_message");
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0]?.customType, "accounts:quota-continue");
+    if (recovers) assert.equal(session.getLastAssistantText(), "available again");
   });
 });
 

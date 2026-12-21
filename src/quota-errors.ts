@@ -8,9 +8,10 @@ export const OPENAI_WORKPLACE_QUOTA_CODE = "subscription_sharing_workplace_indiv
 const OPENAI_QUOTA_CODES = [OPENAI_QUOTA_CODE, OPENAI_WORKPLACE_QUOTA_CODE] as const;
 export const OPENAI_QUOTA_MESSAGE =
   "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.";
-export const CODEX_QUOTA_CODES = ["usage_limit_reached", "usage_not_included"] as const;
-export const CODEX_ACCOUNT_UNUSABLE_CODES = ["deactivated_workspace"] as const;
-export const CODEX_QUOTA_FALLBACK_MESSAGE = "usage_limit_reached: ChatGPT usage quota exceeded.";
+const CODEX_LIMIT = "usage_limit_reached";
+const CODEX_PLAN_RESTRICTION = "usage_not_included";
+const CODEX_WORKSPACE_RESTRICTION = "deactivated_workspace";
+export const CODEX_QUOTA_FALLBACK_MESSAGE = `${CODEX_LIMIT}: ChatGPT usage quota exceeded.`;
 const USAGE_SUFFIXES = [
   "\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage",
   "\nYou've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.",
@@ -62,19 +63,21 @@ export function isOpenAIQuotaError(message: string | undefined): boolean {
   return isOpenAIQuotaEnvelope(parsed);
 }
 
+type RecoveryCause = "quota" | "restricted" | false;
+
 /** Only call for a failed, attributed native OpenAI Codex OAuth request, never for conversation text. */
-export function isCodexQuotaError(message: string | undefined): boolean {
+export function codexRecoveryCause(message: string | undefined): RecoveryCause {
   if (!message) return false;
-  if (isOpenAIQuotaError(message)) return true;
+  if (isOpenAIQuotaError(message)) return "quota";
   let text = message.startsWith("Error: ") ? message.slice(7) : message;
   if (text.startsWith("Codex error: ")) text = text.slice("Codex error: ".length);
-  if (text === "The usage limit has been reached" || CODEX_FRIENDLY_QUOTA_RE.test(text)) return true;
-  for (const code of [...CODEX_QUOTA_CODES, ...CODEX_ACCOUNT_UNUSABLE_CODES]) {
-    if (text === code || text.startsWith(`${code}: `)) return true;
+  if (text === "The usage limit has been reached" || CODEX_FRIENDLY_QUOTA_RE.test(text)) return "quota";
+  for (const code of [CODEX_LIMIT, CODEX_PLAN_RESTRICTION, CODEX_WORKSPACE_RESTRICTION]) {
+    if (text === code || text.startsWith(`${code}: `)) return code === CODEX_LIMIT ? "quota" : "restricted";
   }
   if (text.startsWith("{")) {
     try {
-      if (isCodexAccountUnusableEnvelope(JSON.parse(text))) return true;
+      if (isCodexAccountUnusableEnvelope(JSON.parse(text))) return "restricted";
     } catch {
       // Fall through to HTTP envelope check.
     }
@@ -85,7 +88,7 @@ export function isCodexQuotaError(message: string | undefined): boolean {
   let body = http[3] ?? "";
   if (body.startsWith(`${status} `)) body = body.slice(`${status} `.length);
   if (status === 429 && (body === "The usage limit has been reached" || CODEX_FRIENDLY_QUOTA_RE.test(body))) {
-    return true;
+    return "quota";
   }
   let parsed: unknown;
   try {
@@ -93,14 +96,14 @@ export function isCodexQuotaError(message: string | undefined): boolean {
   } catch {
     return false;
   }
-  if (isCodexAccountUnusableEnvelope(parsed) && status >= 400 && status < 500 && status !== 401) return true;
-  if (status === 402 || status === 403) return isCodexQuotaEnvelope(parsed, status);
-  if (status !== 429) return false;
-  return isCodexQuotaEnvelope(parsed, status);
+  if (isCodexAccountUnusableEnvelope(parsed) && status >= 400 && status < 500 && status !== 401) return "restricted";
+  if (status !== 429 && status !== 402 && status !== 403) return false;
+  return codexEnvelopeCause(parsed, status);
 }
 
-export function isPoolQuotaError(message: string | undefined, provider: OpenAIPoolProviderId = "openai"): boolean {
-  return provider === "openai-codex" ? isCodexQuotaError(message) : isOpenAIQuotaError(message);
+function poolRecoveryCause(message: string | undefined, provider: OpenAIPoolProviderId): RecoveryCause {
+  if (provider === "openai-codex") return codexRecoveryCause(message);
+  return isOpenAIQuotaError(message) && "quota";
 }
 
 function isOpenAIQuotaEnvelope(value: unknown): boolean {
@@ -119,12 +122,8 @@ function isOpenAIQuotaEnvelope(value: unknown): boolean {
   return error.message === OPENAI_QUOTA_MESSAGE || error.detail === OPENAI_QUOTA_MESSAGE;
 }
 
-function isCodexQuotaCode(value: unknown): boolean {
-  return typeof value === "string" && (CODEX_QUOTA_CODES as readonly string[]).includes(value.toLowerCase());
-}
-
 function isCodexAccountUnusableCode(value: unknown): boolean {
-  return typeof value === "string" && (CODEX_ACCOUNT_UNUSABLE_CODES as readonly string[]).includes(value.toLowerCase());
+  return typeof value === "string" && value.toLowerCase() === CODEX_WORKSPACE_RESTRICTION;
 }
 
 function isCodexAccountUnusableEnvelope(value: unknown): boolean {
@@ -145,78 +144,70 @@ function hasCodexUsageLimitMetadata(item: Record<string, unknown>): boolean {
   );
 }
 
-function isCodexQuotaEnvelope(value: unknown, httpStatus?: number): boolean {
-  if (isCodexAccountUnusableEnvelope(value)) return true;
+function codexEnvelopeCause(value: unknown, httpStatus?: number): RecoveryCause {
+  if (isCodexAccountUnusableEnvelope(value)) return "restricted";
   if (httpStatus === undefined || httpStatus === 429) {
-    if (isOpenAIQuotaEnvelope(value)) return true;
+    if (isOpenAIQuotaEnvelope(value)) return "quota";
   }
   if (!record(value)) return false;
   const error = Object.hasOwn(value, "error") ? value.error : value;
   if (!record(error)) return false;
-  let matched = false;
-  let matchedUsageNotIncluded = false;
+  let matched: RecoveryCause = false;
   for (const item of [value, error]) {
     const status = typeof item.status === "number" ? item.status : httpStatus;
     if (status !== undefined && status >= 400 && status !== 429 && status !== 402 && status !== 403) return false;
-    const code = item.code;
-    if (code !== undefined && code !== null && code !== "") {
-      if (isCodexQuotaCode(code)) {
-        matched = true;
-        if (typeof code === "string" && code.toLowerCase() === "usage_not_included") matchedUsageNotIncluded = true;
-      } else if (typeof code === "string" && code.toLowerCase() === "rate_limit_exceeded") {
-        if (!hasCodexUsageLimitMetadata(error) && !hasCodexUsageLimitMetadata(value)) return false;
-        matched = true;
-      } else {
+    for (const field of ["code", "type"]) {
+      const raw = item[field];
+      if (raw === undefined || raw === null || raw === "") continue;
+      const code = typeof raw === "string" ? raw.toLowerCase() : undefined;
+      if (code === CODEX_PLAN_RESTRICTION) {
+        matched = "restricted";
+      } else if (code === CODEX_LIMIT || code === "rate_limit_exceeded") {
+        if (code === "rate_limit_exceeded" && !hasCodexUsageLimitMetadata(error) && !hasCodexUsageLimitMetadata(value))
+          return false;
+        matched ||= "quota";
+      } else if (field === "code") {
+        // A conflicting code rules out recovery. The type can also describe the stream event.
         return false;
       }
     }
-    const type = item.type;
-    if (type !== undefined && type !== null && type !== "" && type !== "error") {
-      if (isCodexQuotaCode(type)) {
-        matched = true;
-        if (typeof type === "string" && type.toLowerCase() === "usage_not_included") matchedUsageNotIncluded = true;
-      } else if (typeof type === "string" && type.toLowerCase() === "rate_limit_exceeded") {
-        if (!hasCodexUsageLimitMetadata(error) && !hasCodexUsageLimitMetadata(value)) return false;
-        matched = true;
-      }
-    }
   }
-  if (httpStatus === 402 || httpStatus === 403) {
-    return matchedUsageNotIncluded;
-  }
-  if (matched) return true;
-  return (
+  if (matched === "restricted") return matched;
+  if (httpStatus === 402 || httpStatus === 403) return false;
+  if (matched) return matched;
+  const friendly =
     (typeof error.message === "string" && CODEX_FRIENDLY_QUOTA_RE.test(error.message)) ||
-    (typeof error.detail === "string" && CODEX_FRIENDLY_QUOTA_RE.test(error.detail))
-  );
+    (typeof error.detail === "string" && CODEX_FRIENDLY_QUOTA_RE.test(error.detail));
+  return friendly && "quota";
 }
 
-function isQuotaEnvelope(value: unknown, provider: OpenAIPoolProviderId): boolean {
-  return provider === "openai-codex" ? isCodexQuotaEnvelope(value) : isOpenAIQuotaEnvelope(value);
+function envelopeCause(value: unknown, provider: OpenAIPoolProviderId): RecoveryCause {
+  if (provider === "openai-codex") return codexEnvelopeCause(value);
+  return isOpenAIQuotaEnvelope(value) && "quota";
 }
 
 /** Preserve transport evidence before the OpenAI/Codex SDK discards SSE/WebSocket error codes.
- * Bytes and normal retry behavior pass through unchanged. Only a verified HTTP
- * quota response gets the SDK's supported no-retry header. Never tee whole streams.
+ * Bytes and normal retry behavior pass through unchanged. Only a verified limit
+ * or account restriction gets the SDK's no-retry header. Never tee whole streams.
  */
 export function captureQuotaEvidence(
   fetchRequest: typeof globalThis.fetch = globalThis.fetch,
   provider: OpenAIPoolProviderId = "openai",
 ) {
-  let limited: boolean | undefined;
+  let cause: RecoveryCause | undefined;
   const observeStreamEvent = (value: unknown, eventName?: string) => {
     if (!record(value)) return;
     if (eventName === "error" || value.type === "error") {
-      limited = isQuotaEnvelope(value, provider);
+      cause = envelopeCause(value, provider);
     } else if (value.type === "response.failed" && record(value.response)) {
-      limited = isQuotaEnvelope(value.response, provider);
+      cause = envelopeCause(value.response, provider);
     }
   };
   const fetch: typeof globalThis.fetch = async (input, init) => {
-    limited = undefined;
+    cause = undefined;
     const response = await fetchRequest(input, init);
     if (!response.ok) {
-      limited = false;
+      cause = false;
       const inspectStatus =
         response.status === 429 ||
         (provider === "openai-codex" &&
@@ -232,7 +223,7 @@ export function captureQuotaEvidence(
           const part = await reader.read();
           if (part.done) {
             text += decoder.decode();
-            limited = isPoolQuotaError(`${response.status} ${text}`, provider);
+            cause = poolRecoveryCause(`${response.status} ${text}`, provider);
             break;
           }
           text += decoder.decode(part.value, { stream: true });
@@ -240,7 +231,7 @@ export function captureQuotaEvidence(
       } finally {
         void reader.cancel().catch(() => {});
       }
-      if (!limited) return response;
+      if (!cause) return response;
       const headers = new Headers(response.headers);
       headers.set("x-should-retry", "false");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
@@ -253,7 +244,7 @@ export function captureQuotaEvidence(
       onError(error) {
         if (error.type === "max-buffer-size-exceeded") {
           disabled = true;
-          limited = false;
+          cause = false;
         }
       },
       onEvent(event) {
@@ -274,7 +265,7 @@ export function captureQuotaEvidence(
               parser.feed(decoder.decode(chunk, { stream: true }));
             } catch {
               disabled = true;
-              limited = false;
+              cause = false;
             }
           }
           controller.enqueue(chunk);
@@ -283,5 +274,10 @@ export function captureQuotaEvidence(
     );
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
-  return { fetch, observeStreamEvent, limited: () => limited };
+  // Explicit negative evidence takes precedence over an SDK error that lost its code.
+  return {
+    fetch,
+    observeStreamEvent,
+    recoveryCause: (message?: string) => cause ?? poolRecoveryCause(message, provider),
+  };
 }

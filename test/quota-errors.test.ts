@@ -4,7 +4,7 @@ import { test } from "vitest";
 import {
   captureQuotaEvidence,
   OPENAI_QUOTA_CODE as code,
-  isCodexQuotaError,
+  codexRecoveryCause,
   isOpenAIQuotaError,
   OPENAI_QUOTA_MESSAGE as message,
   OPENAI_WORKPLACE_QUOTA_CODE as workplaceCode,
@@ -128,7 +128,7 @@ test.each([
   assert.equal(requests, 1);
   assert.equal(result.stopReason, "error");
   assert.equal(
-    evidence.limited() ?? isOpenAIQuotaError(result.errorMessage),
+    Boolean(evidence.recoveryCause(result.errorMessage)),
     expected,
     result.errorMessage ?? "Missing native error",
   );
@@ -164,6 +164,12 @@ test.each([
   "You have hit your ChatGPT usage limit (Plus). Try again in ~12 min.",
   http({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
   http({ error: { code: "rate_limit_exceeded", resets_in_seconds: 120 } }),
+])("recognizes Codex subscription quota: %s", (error) => {
+  assert.equal(codexRecoveryCause(error), "quota");
+});
+
+test.each([
+  "usage_not_included: account has no entitlement",
   http({ error: { code: "usage_not_included" } }, 402),
   http({ error: { code: "usage_not_included" } }, 403),
   JSON.stringify({ detail: { code: "deactivated_workspace" } }),
@@ -171,8 +177,8 @@ test.each([
   http({ detail: { code: "deactivated_workspace" } }, 402),
   http({ detail: { code: "deactivated_workspace" } }, 403),
   http({ detail: { code: "deactivated_workspace" } }, 400),
-])("recognizes Codex subscription quota and unusable workspace errors: %s", (error) => {
-  assert.equal(isCodexQuotaError(error), true);
+])("distinguishes plan and workspace restrictions from usage limits: %s", (error) => {
+  assert.equal(codexRecoveryCause(error), "restricted");
 });
 
 test.each([
@@ -183,12 +189,12 @@ test.each([
   http({ detail: { code: "deactivated_workspace" } }, 401),
   http({ error: { code: "forbidden", message: "Access denied" } }, 403),
 ])("does not confuse Codex authentication and ordinary rate limits with quota: %s", (error) => {
-  assert.equal(isCodexQuotaError(error), false);
+  assert.equal(codexRecoveryCause(error), false);
 });
 
 test.each([
-  [402, { detail: { code: "deactivated_workspace" } }, true],
-  [403, { error: { code: "usage_not_included" } }, true],
+  [402, { detail: { code: "deactivated_workspace" } }, "restricted"],
+  [403, { error: { code: "usage_not_included" } }, "restricted"],
   [401, { error: { code: "usage_limit_reached" } }, false],
   [403, { error: { code: "forbidden", message: "Access denied" } }, false],
 ] as const)("Codex HTTP evidence classifies status %s accurately", async (status, body, expected) => {
@@ -201,17 +207,17 @@ test.each([
     "openai-codex",
   );
   await evidence.fetch("https://chatgpt.com/backend-api/codex/responses");
-  assert.equal(evidence.limited(), expected);
+  assert.equal(evidence.recoveryCause("usage_limit_reached"), expected);
 });
 
 test.each([
-  [{ type: "error", error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }, true],
-  [{ type: "response.failed", response: { error: { code: "usage_not_included" } } }, true],
+  [{ type: "error", error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }, "quota"],
+  [{ type: "response.failed", response: { error: { code: "usage_not_included" } } }, "restricted"],
   [{ type: "error", error: { code: "invalid_api_key", message: "The usage limit has been reached" } }, false],
 ] as const)("captures Codex WebSocket event evidence without leaking errors across requests", (event, expected) => {
   const evidence = captureQuotaEvidence(undefined, "openai-codex");
   evidence.observeStreamEvent(event);
-  assert.equal(evidence.limited(), expected);
+  assert.equal(evidence.recoveryCause(), expected);
 });
 
 test("SSE transport preserves split UTF-8 bytes and captures a conflicting nested code", async () => {
@@ -232,5 +238,5 @@ test("SSE transport preserves split UTF-8 bytes and captures a conflicting neste
   );
   const response = await evidence.fetch("https://api.openai.com/v1/responses");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
-  assert.equal(evidence.limited(), false);
+  assert.equal(evidence.recoveryCause(message), false);
 });

@@ -12,7 +12,9 @@ import {
 import { AccountStore } from "../../src/account-store.js";
 import accountsExtension from "../../src/accounts.js";
 import { OPENAI_QUOTA_MESSAGE } from "../../src/quota-errors.js";
+import { QuotaRecoveryError } from "../../src/quota-failure.js";
 import { FileAccountStorageBackend } from "../../src/storage.js";
+import { completed } from "./openai-stream.js";
 
 const send = (message: unknown) => process.send?.(message);
 let release!: () => void;
@@ -35,6 +37,7 @@ process.once("message", async (directory: string) => {
     const moduleId = "@earendil-works/pi-ai/api/openai-responses";
     const native = (await import(moduleId)) as ProviderStreams;
     const keys: string[] = [];
+    let checkedB = false;
     globalThis.fetch = async (input, init) => {
       const key = new Request(input, init).headers.get("authorization") === "Bearer offline-a" ? "a" : "b";
       keys.push(key);
@@ -43,19 +46,7 @@ process.once("message", async (directory: string) => {
         await released;
         return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
       }
-      const item = {
-        type: "message",
-        id: "offline",
-        role: "assistant",
-        content: [{ type: "output_text", text: "recovered", annotations: [] }],
-      };
-      const output = [
-        { type: "response.output_item.done", item },
-        { type: "response.completed", response: { status: "completed", output: [item] } },
-      ];
-      return new Response(output.map((value) => `event: ${value.type}\ndata: ${JSON.stringify(value)}\n\n`).join(""), {
-        headers: { "content-type": "text/event-stream" },
-      });
+      return completed("recovered");
     };
     const loader = new DefaultResourceLoader({
       cwd: directory,
@@ -88,9 +79,14 @@ process.once("message", async (directory: string) => {
                 },
               },
             ],
-            probe: async () => {
+            probe: async (_store, _adapters, _ctx, _model, candidate) => {
               send({ kind: "probe" });
               await delay(50);
+              if (candidate.account === "a") return "quota";
+              if (!checkedB) {
+                checkedB = true;
+                throw new QuotaRecoveryError("transport");
+              }
               return "pong";
             },
           });

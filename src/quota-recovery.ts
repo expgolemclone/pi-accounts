@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type AccountStore, credentialGeneration, parseAccountName, type StoredCredential } from "./account-store.ts";
-import { QuotaRecoveryError } from "./quota-failure.ts";
+import { PROBE_FAILURES, type QuotaFailureReason, QuotaRecoveryError } from "./quota-failure.ts";
 import {
   getPoolCredential,
   isOpenAIPoolProvider,
@@ -39,7 +39,60 @@ export type CandidateProbe = (
   credential: StoredCredential,
   signal: AbortSignal,
 ) => Promise<"pong" | "quota" | "unsupported">;
+type ProbeOutcome = Awaited<ReturnType<CandidateProbe>> | QuotaFailureReason | "unknown";
+type Check = {
+  candidate: OpenAIPoolCandidate;
+  credential: StoredCredential;
+  generation: string | undefined;
+  outcome: ProbeOutcome;
+};
 const ROUND_TIMEOUT_MS = 180_000;
+const RECHECK_DELAY_MS = 1_000;
+const TRANSIENT = new Set<ProbeOutcome>(["transport", "inference_timeout", "provider", "reply"]);
+
+const OUTCOME_LABEL: Record<ProbeOutcome, string> = {
+  ...PROBE_FAILURES,
+  quota: "usage limit",
+  pong: "verified but skipped",
+  unsupported: "unsupported",
+  unknown: "unclassified errors",
+};
+
+// Replace each outcome on recheck. Old successes must not survive a new failure,
+// and only safe categories, never provider text, may reach the shared result.
+async function inspect(store: AccountStore, batch: Check[], probe: CandidateProbe, signal: AbortSignal) {
+  await Promise.all(
+    batch.map(async (check) => {
+      if (signal.aborted) return;
+      try {
+        check.outcome = check.generation ? await probe(check.candidate, check.credential, signal) : "credential";
+      } catch (error) {
+        check.outcome = error instanceof QuotaRecoveryError ? error.reason : "unknown";
+      }
+    }),
+  );
+  signal.throwIfAborted();
+  const latest = await store.readAsync(signal);
+  for (const check of batch) {
+    if (credentialGeneration(getPoolCredential(latest, check.candidate)) !== check.generation) {
+      check.outcome = "credential";
+    }
+  }
+  return readSharedSelection(latest);
+}
+
+function stopped(checks: Check[]): RecoveryResult {
+  const counts = new Map<ProbeOutcome, number>();
+  for (const { outcome } of checks) counts.set(outcome, (counts.get(outcome) ?? 0) + 1);
+  if (counts.get("quota") === checks.length) {
+    return {
+      status: "stopped",
+      message: `Automatic retry stopped. Usage limit confirmed: ${checks.length}/${checks.length}.`,
+    };
+  }
+  const summary = Array.from(counts, ([reason, count]) => `${OUTCOME_LABEL[reason]}: ${count}`).join(", ");
+  return { status: "stopped", message: `Automatic retry stopped - ${summary || "no saved accounts"}.` };
+}
 
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
@@ -188,14 +241,12 @@ export class QuotaRecovery {
     const operation = AbortSignal.any([signal, deadline]);
     try {
       result = await this.lead(id, round, pool, probe, operation);
-    } catch (error) {
+    } catch {
       result = {
         status: "stopped",
         message: operation.aborted
           ? "OpenAI account recovery cancelled or timed out. No automatic retry was scheduled."
-          : error instanceof QuotaRecoveryError
-            ? error.message
-            : "OpenAI account recovery stopped. Check account authentication, storage and transport.",
+          : "OpenAI account recovery stopped. Check account authentication, storage and transport.",
       };
     }
     // Publish cancellation too, so other processes stop waiting. Never use the cancelled
@@ -238,8 +289,14 @@ export class QuotaRecovery {
     signal: AbortSignal,
   ): Promise<RecoveryResult> {
     signal.throwIfAborted();
-    const verified = new Map<string, string>();
-    let limited = 0;
+    const checks: Check[] = pool.map(({ credential, ...candidate }) => ({
+      candidate,
+      credential,
+      generation: credentialGeneration(credential),
+      outcome: "unknown",
+    }));
+    const byKey = new Map(checks.map((check) => [poolCandidateKey(check.candidate), check]));
+    const remaining = round.remaining.flatMap((candidate) => byKey.get(poolCandidateKey(candidate)) ?? []);
     const watchController = new AbortController();
     const probeController = new AbortController();
     const probeSignal = AbortSignal.any([signal, probeController.signal]);
@@ -259,61 +316,61 @@ export class QuotaRecovery {
         if (!watchSignal.aborted) probeController.abort();
       }
     })();
+
+    let winner: Check | undefined;
     try {
-      const outcomes = await Promise.allSettled(
-        pool.map(async ({ credential, ...candidate }) => {
-          probeSignal.throwIfAborted();
-          const generation = credentialGeneration(credential);
-          if (!generation) throw new QuotaRecoveryError("credential");
-          const outcome = await probe(candidate, credential, probeSignal);
-          if (outcome === "quota") limited++;
-          if (outcome === "pong") verified.set(poolCandidateKey(candidate), generation);
-        }),
-      );
-      if (outcomes.length && outcomes.every((outcome) => outcome.status === "rejected")) throw outcomes[0].reason;
+      const shared = await inspect(this.store, checks, probe, probeSignal);
+      if (shared?.revision !== round.revision) return SUPERSEDED_ROUND;
+      // First use a verified alternative in rotation order. Only the representative
+      // rechecks inconclusive results, without starting another sweep or replaying the conversation.
+      winner = remaining.find((check) => check.outcome === "pong");
+      if (!winner) {
+        const retry = remaining.filter((check) => TRANSIENT.has(check.outcome));
+        // Only the original failure can retry its own login. Publishing a fresh
+        // revision consumes this chance even when the same login is selected.
+        if (id === round.revision && shared.account !== null) {
+          const original = byKey.get(poolCandidateKey(shared));
+          if (original && (original.outcome === "pong" || TRANSIENT.has(original.outcome))) retry.push(original);
+        }
+        if (retry.length) {
+          await delay(RECHECK_DELAY_MS, undefined, { signal: probeSignal });
+          const latest = await inspect(this.store, retry, probe, probeSignal);
+          if (latest?.revision !== round.revision) return SUPERSEDED_ROUND;
+          winner = retry.find((check) => check.outcome === "pong");
+        }
+      }
     } finally {
       watchController.abort();
       await watch;
     }
     probeSignal.throwIfAborted();
-    const latest = await this.store.readAsync(signal);
-    if (readSharedSelection(latest)?.revision !== round.revision) return SUPERSEDED_ROUND;
-
-    // Response timing never decides the winner. A ping alone does not spend a real retry.
-    for (const candidate of round.remaining) {
-      const generation = verified.get(poolCandidateKey(candidate));
-      if (!generation || credentialGeneration(getPoolCredential(latest, candidate)) !== generation) continue;
-      // Serialize result publication with waiter expiry. No inference runs under this
-      // lock; a timed-out/dead representative cannot publish after its round stopped.
-      return this.backend.withLockAsync(async (raw) => {
-        const data = parse(raw);
-        const current = data.rounds[id];
-        if (!current || current.owner !== round.owner || current.revision !== round.revision)
-          return { result: SUPERSEDED_ROUND };
-        if (current.result) return { result: current.result };
-        signal.throwIfAborted();
-        const published = await this.selection.select(
-          candidate,
-          signal,
-          () => !signal.aborted && Date.now() < round.deadline,
-          round.revision,
-          generation,
-        );
-        const result: RecoveryResult = published
-          ? { status: "ready", revision: published.revision, round: id }
-          : {
-              status: "stopped",
-              message: "A newer OpenAI selection or credential superseded the verified probe.",
-            };
-        current.remaining = current.remaining.filter((entry) => !samePoolCandidate(entry, candidate));
-        current.result = result;
-        return { result, next: `${JSON.stringify(data, null, 2)}\n` };
-      }, signal);
-    }
-    const message =
-      pool.length > 0 && limited === pool.length
-        ? "All checked accounts reported a usage limit."
-        : "No saved OpenAI or Codex account is eligible for automatic retry.";
-    return { status: "stopped", message: `${message} Send a new request to retry.` };
+    if (!winner) return stopped(checks);
+    const { candidate, generation } = winner;
+    // Serialize result publication with waiter expiry. No inference runs under this
+    // lock; a timed-out/dead representative cannot publish after its round stopped.
+    return this.backend.withLockAsync(async (raw) => {
+      const data = parse(raw);
+      const current = data.rounds[id];
+      if (!current || current.owner !== round.owner || current.revision !== round.revision)
+        return { result: SUPERSEDED_ROUND };
+      if (current.result) return { result: current.result };
+      signal.throwIfAborted();
+      const published = await this.selection.select(
+        candidate,
+        signal,
+        () => !signal.aborted && Date.now() < round.deadline,
+        round.revision,
+        generation,
+      );
+      const result: RecoveryResult = published
+        ? { status: "ready", revision: published.revision, round: id }
+        : {
+            status: "stopped",
+            message: "A newer OpenAI selection or credential superseded the verified probe.",
+          };
+      current.remaining = current.remaining.filter((entry) => !samePoolCandidate(entry, candidate));
+      current.result = result;
+      return { result, next: `${JSON.stringify(data, null, 2)}\n` };
+    }, signal);
   }
 }

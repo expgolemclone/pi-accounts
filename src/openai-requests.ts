@@ -11,7 +11,7 @@ import {
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AccountStore, StoredCredential } from "./account-store.ts";
 import type { AccountProviderAdapter, AccountProviderId } from "./oauth.ts";
-import type { probeAccount } from "./quota-probe.ts";
+import { probeAccount } from "./quota-probe.ts";
 import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.ts";
 import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.ts";
 import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.ts";
@@ -53,10 +53,9 @@ export class OpenAIRequests {
     ) => Promise<OpenAIRequestAuth>,
     private readonly current: (ctx: ExtensionContext) => boolean,
     private readonly snapshot: () => SharedSelection | undefined,
-    private readonly probe: typeof probeAccount = async (...args) => {
-      const { probeAccount } = await import("./quota-probe.ts");
-      return probeAccount(...args);
-    },
+    // Load once before the first parallel sweep. Concurrent dynamic imports in
+    // Pi's source loader can expose a partially initialized probe module.
+    private readonly probe: typeof probeAccount = probeAccount,
   ) {
     this.tracker = new QuotaTracker(
       store,
@@ -88,7 +87,7 @@ export class OpenAIRequests {
     const operation = AbortSignal.any([signal, controller.signal]);
     const pending: Pending = { revision: selection.revision, controller };
     if (!ctx.isIdle()) session.pending = pending;
-    ctx.ui.notify("Usage limit reached. Checking all saved OpenAI and Codex accounts.", "warning");
+    ctx.ui.notify("Checking saved OpenAI and Codex accounts for automatic recovery.", "warning");
     // Await while the request's operation signal is still active. Escape cancels
     // all probes here; there must be no asynchronous waiting at the final boundary.
     pending.completion = this.recovery

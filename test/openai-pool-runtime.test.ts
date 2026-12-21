@@ -19,6 +19,7 @@ import type { AccountProviderAdapter } from "../src/oauth.js";
 import { OPENAI_QUOTA_MESSAGE, OPENAI_WORKPLACE_QUOTA_CODE } from "../src/quota-errors.js";
 import { type OpenAIPoolCandidate, OpenAISelection } from "../src/shared-selection.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
+import { completed } from "./fixtures/openai-stream.js";
 import { isolateAccountEnvironment } from "./isolate-account-environment.js";
 
 isolateAccountEnvironment();
@@ -43,24 +44,6 @@ const credentials = (access: string) => ({
   refresh: "offline-refresh",
   expires: Date.now() + 3_600_000,
 });
-
-function completed(text = "pool-ok") {
-  const item = {
-    type: "message",
-    id: "offline-message",
-    role: "assistant",
-    status: "completed",
-    content: [{ type: "output_text", text, annotations: [] }],
-  };
-  const events = [
-    { type: "response.created", response: { id: "offline-response" } },
-    { type: "response.output_item.done", output_index: 0, item },
-    { type: "response.completed", response: { id: "offline-response", status: "completed", output: [item] } },
-  ];
-  return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-    headers: { "content-type": "text/event-stream" },
-  });
-}
 
 type RequestRecord = {
   provider: OpenAIPoolCandidate["provider"];
@@ -324,18 +307,23 @@ test.each(routes)(
   },
 );
 
-test("a ping checks the same model ID on both native endpoints even when Codex lacks a catalog entry", async () => {
-  const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(["openai:a"]), {
+test("a missing Codex catalog entry permits a ping but only the reconfirmed OpenAI login can resume", async () => {
+  const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(), {
     modelId: "gpt-4o",
+    errorResponse: (_provider, _account, count) =>
+      count === 1
+        ? new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 })
+        : undefined,
   });
   try {
     await h.session.prompt("do not replay on an unsupported model");
-    assert.deepEqual(probeKeys(h.probes), pair);
+    assert.deepEqual(probeKeys(h.probes), [...pair, "openai:a"]);
     assert.ok(h.probes.every(({ body }) => JSON.parse(body).model === "gpt-4o"));
     assert.deepEqual(
       h.requests.map(({ account }) => account),
-      ["a"],
+      ["a", "a"],
     );
+    assert.equal(h.session.getLastAssistantText(), "pool-ok");
     assert.equal((await h.selection.ensure()).account, "a");
     assert.deepEqual(h.errors, []);
   } finally {

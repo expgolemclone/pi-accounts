@@ -10,7 +10,6 @@ import { type AccountStore, credentialGeneration, type StoredCredential } from "
 import {
   CODEX_QUOTA_FALLBACK_MESSAGE,
   captureQuotaEvidence,
-  isPoolQuotaError,
   OPENAI_QUOTA_CODE,
   OPENAI_QUOTA_MESSAGE,
 } from "./quota-errors.ts";
@@ -109,25 +108,19 @@ export class QuotaTracker {
         return (async function* () {
           for await (const event of source) {
             if (event.type === "done" && !signal.aborted && isOperationCurrent()) succeeded(ctx, round);
-            if (
-              event.type === "error" &&
-              event.error.stopReason === "error" &&
-              (evidence.limited() ?? isPoolQuotaError(event.error.errorMessage, target.provider))
-            ) {
-              await recover();
+            if (event.type === "error" && event.error.stopReason === "error") {
+              const cause = evidence.recoveryCause(event.error.errorMessage);
+              if (cause) await recover();
               // Prevent Pi from retrying the exhausted account before its actionable
               // boundary. Unrelated provider errors retain normal retry behavior.
-              if (isRetryableAssistantError(event.error)) {
-                yield {
-                  ...event,
-                  error: {
-                    ...event.error,
-                    errorMessage:
-                      target.provider === "openai-codex"
-                        ? CODEX_QUOTA_FALLBACK_MESSAGE
-                        : `${OPENAI_QUOTA_CODE}: ${OPENAI_QUOTA_MESSAGE}`,
-                  },
-                };
+              if (cause && isRetryableAssistantError(event.error)) {
+                const errorMessage =
+                  cause === "restricted"
+                    ? "The plan or workspace does not allow this request."
+                    : target.provider === "openai-codex"
+                      ? CODEX_QUOTA_FALLBACK_MESSAGE
+                      : `${OPENAI_QUOTA_CODE}: ${OPENAI_QUOTA_MESSAGE}`;
+                yield { ...event, error: { ...event.error, errorMessage } };
                 continue;
               }
             }

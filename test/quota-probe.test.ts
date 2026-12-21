@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import type { Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { OPENAI_QUOTA_MESSAGE } from "../src/quota-errors.ts";
+import { QuotaRecoveryError } from "../src/quota-failure.ts";
 import { runProbeProcess } from "../src/quota-probe.ts";
 
 const model: Model<"openai-responses"> = {
@@ -37,7 +38,7 @@ function pong(response: ServerResponse, text = "pong") {
   response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
 }
 
-test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %s", async (outcome) => {
+test.each(["pong", "quota", "restricted"] as const)("Codex probe classifies %s without retrying", async (outcome) => {
   const token = `header.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-id" } })).toString("base64url")}.signature`;
   let requests = 0;
   let authorization: string | undefined;
@@ -49,7 +50,10 @@ test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %
     request.resume();
     request.on("end", () => {
       if (outcome === "pong") pong(response);
-      else {
+      else if (outcome === "restricted") {
+        response.writeHead(402, { "content-type": "application/json" });
+        response.end(JSON.stringify({ detail: { code: "deactivated_workspace" } }));
+      } else {
         response.writeHead(429, { "content-type": "application/json" });
         response.end(
           JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
@@ -66,7 +70,9 @@ test.each(["pong", "quota"] as const)("Codex probe uses native SSE and returns %
       api: "openai-codex-responses",
       baseUrl,
     };
-    assert.equal(await runProbeProcess(codexModel, { apiKey: token }, AbortSignal.timeout(30_000)), outcome);
+    const operation = runProbeProcess(codexModel, { apiKey: token }, AbortSignal.timeout(30_000));
+    if (outcome === "restricted") await assert.rejects(operation, { reason: "restricted" });
+    else assert.equal(await operation, outcome);
     assert.equal(requests, 1);
     assert.equal(authorization, `Bearer ${token}`);
     assert.equal(accountId, "fixture-id");
@@ -149,7 +155,7 @@ describe("OpenAI probe", () => {
 
   test("successful inference with the wrong reply is not verified pong", async () => {
     pong(response, "not pong");
-    await assert.rejects(operation, /pong/);
+    await assert.rejects(operation, { reason: "reply" });
     assert.equal(requests, 1);
   });
 
@@ -161,8 +167,9 @@ describe("OpenAI probe", () => {
 
   for (const fixture of [
     { status: 429, message: OPENAI_QUOTA_MESSAGE, expected: "quota" },
-    { status: 429, message: "Try again later", expected: "invalid" },
-    { status: 503, message: "Server unavailable secret-provider-body", expected: "invalid" },
+    { status: 429, message: "Try again later", expected: "provider" },
+    { status: 503, message: "Server unavailable secret-provider-body", expected: "provider" },
+    { status: 400, message: "Bad request secret-provider-body", expected: "rejected" },
     { status: 401, message: "Bearer synthetic-access rt.synthetic-refresh", expected: "authentication" },
   ]) {
     test(`headless probe performs exactly one HTTP ${fixture.status} attempt for ${fixture.expected}`, async () => {
@@ -171,7 +178,8 @@ describe("OpenAI probe", () => {
       if (fixture.expected === "quota") assert.equal(await operation, "quota");
       else
         await assert.rejects(operation, (error: Error) => {
-          assert.match(error.message, fixture.expected === "authentication" ? /authentication/ : /non-quota/);
+          assert.ok(error instanceof QuotaRecoveryError);
+          assert.equal(error.reason, fixture.expected);
           assert.doesNotMatch(error.message, /secret-provider-body|synthetic-access|synthetic-refresh/);
           return true;
         });
@@ -184,15 +192,15 @@ describe("OpenAI probe", () => {
     response.end(
       `event: error\ndata: ${JSON.stringify({ type: "error", code: "invalid_api_key", message: OPENAI_QUOTA_MESSAGE })}\n\n`,
     );
-    await assert.rejects(operation, /non-quota/);
+    await assert.rejects(operation, { reason: "rejected" });
     assert.equal(requests, 1);
   });
 
-  test("cancelling a live probe kills its owned child and releases the operation", async () => {
+  test("cancelling a live probe releases the operation", async () => {
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.flushHeaders();
     controller.abort();
-    await assert.rejects(operation, /cancelled/);
+    await assert.rejects(operation, { reason: "cancelled" });
     assert.equal(requests, 1);
   });
 });

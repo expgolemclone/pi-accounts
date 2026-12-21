@@ -1,89 +1,42 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { afterAll, beforeAll, test } from "vitest";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
+import { beforeAll, test } from "vitest";
 import { stageExtension } from "./support.ts";
 
-let directory: string;
-let child: ChildProcess;
-let closed: Promise<unknown[]>;
-let respond: () => void;
-let result: Promise<unknown>;
-let requests = 0;
-let input = "";
-let received!: () => void;
-const requestReceived = new Promise<void>((done) => {
-  received = done;
-});
-const server = createServer((request, response) => {
-  requests++;
-  request.setEncoding("utf8");
-  request.on("data", (chunk: string) => {
-    input += chunk;
-  });
-  request.on("end", () => {
-    const item = {
-      type: "message",
-      id: "offline",
-      role: "assistant",
-      content: [{ type: "output_text", text: "pong", annotations: [] }],
-    };
-    const events = [
-      { type: "response.output_item.done", output_index: 0, item },
-      { type: "response.completed", response: { status: "completed", output: [item] } },
-    ];
-    respond = () => {
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
-    };
-    received();
-  });
-});
+let output: string;
+let requests: { login: string; ping: boolean; body: string }[];
 
 beforeAll(async () => {
-  directory = await mkdtemp(join(tmpdir(), "accounts-cli-probe-"));
-  const staged = await stageExtension(join(directory, "agent"));
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const model = {
-    id: "offline",
-    name: "Offline",
-    provider: "openai",
-    api: "openai-responses",
-    baseUrl: `http://127.0.0.1:${address.port}/v1`,
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 8192,
-    maxTokens: 32,
-  };
-  const probe = join(staged, "src/quota-probe.ts");
-  const extension = join(directory, "fixture.ts");
+  const directory = getAgentDir();
+  const staged = await stageExtension(directory);
+  const accounts = Object.fromEntries(
+    ["a", "b", "c"].map((name) => [
+      name,
+      { type: "oauth", access: `offline-${name}`, refresh: "synthetic", expires: Date.now() + 3_600_000 },
+    ]),
+  );
   await writeFile(
-    extension,
-    `import {runProbeProcess} from ${JSON.stringify(pathToFileURL(probe).href)};
-export default function(pi) {
-  const requested = new Promise(resolve => process.once('message', resolve));
-  pi.on('session_start', () => process.send({kind:'ready'}));
-  pi.registerCommand('fixture', {description:'Offline probe', handler:async()=>{
-    await requested;
-    try { process.send({kind:'result',value:await runProbeProcess(${JSON.stringify(model)},{apiKey:'offline-synthetic-access'},new AbortController().signal)},()=>process.disconnect()); }
-    catch { process.send({kind:'result',value:'failed'},()=>process.disconnect()); }
-  }});
-}`,
+    join(directory, "pi-accounts.json"),
+    JSON.stringify({ version: 1, providers: { openai: { active: "a", accounts } } }),
   );
   const hostRoot = getPackageDir();
   const host = JSON.parse(await readFile(join(hostRoot, "package.json"), "utf8"));
-  child = spawn(
+  const cli = promisify(execFile)(
     process.execPath,
     [
+      // --offline disables startup traffic, not inference. Disable sockets as well.
+      "--permission",
+      "--allow-fs-read=*",
+      `--allow-fs-write=${directory}`,
+      "--allow-child-process",
+      "--allow-worker",
+      "--allow-addons",
+      "--allow-ffi",
       join(hostRoot, host.bin.pi),
       "--offline",
       "--no-extensions",
@@ -96,62 +49,47 @@ export default function(pi) {
       "--no-tools",
       "--no-approve",
       "-e",
-      extension,
+      fileURLToPath(new URL("./fixtures/quota-cli-provider.ts", import.meta.url)),
+      "-e",
+      join(staged, "src/index.ts"),
+      "--model",
+      "openai/gpt-5.5",
       "-p",
-      "/fixture",
+      "original conversation",
     ],
     {
       cwd: directory,
-      env: { ...process.env, PI_CODING_AGENT_DIR: join(directory, "agent"), PI_OFFLINE: "1" },
-      stdio: ["ignore", "ignore", "pipe", "ipc"],
+      env: {
+        ...process.env,
+        PI_ACCOUNT: undefined,
+        OPENAI_API_KEY: undefined,
+        OPENAI_CODEX_API_KEY: undefined,
+        PI_OFFLINE: "1",
+      },
+      timeout: 20_000,
       windowsHide: true,
     },
   );
-  closed = once(child, "close");
-  let stderr = "";
-  child.stderr?.on("data", (chunk) => {
-    stderr = (stderr + String(chunk)).slice(-8192);
-  });
-  const ready = new Promise<void>((done, reject) => {
-    child.on("message", (value) => {
-      if ((value as { kind?: string }).kind === "ready") done();
-    });
-    child.once("close", () => reject(new Error(`CLI exited before readiness: ${stderr}`)));
-    child.once("error", reject);
-  });
-  result = new Promise((done, reject) => {
-    child.on("message", (value) => {
-      if ((value as { kind?: string }).kind === "result") done((value as { value: unknown }).value);
-    });
-    child.once("close", () => reject(new Error(`CLI exited without result: ${stderr}`)));
-    child.once("error", reject);
-  });
-  void result.catch(() => {});
-  await ready;
-  child.send({ kind: "run" });
-  await Promise.race([
-    requestReceived,
-    result.then(() => {
-      throw new Error("Probe completed without making a request.");
-    }),
-  ]);
+  cli.child.stdin?.end();
+  output = (await cli).stdout;
+  requests = (await readFile(join(directory, "requests.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 });
 
-afterAll(async () => {
-  child?.kill();
-  if (closed) await closed;
-  server.closeAllConnections();
-  if (server.listening) await new Promise<void>((done) => server.close(() => done()));
-  if (directory) await rm(directory, { recursive: true, force: true });
-});
-
-test("bundled CLI runs the source probe without extension-local Pi peers", async () => {
-  respond();
-  assert.deepEqual({ result: await result, requests }, { result: "pong", requests: 1 });
-  const [code] = await closed;
-  assert.equal(code, 0);
-  const body = JSON.parse(input);
-  assert.match(JSON.stringify(body.input), /ping/u);
-  assert.doesNotMatch(input, /AGENTS|PLAN|original conversation|powershell/u);
-  assert.equal(body.tools, undefined);
+test("a cold bundled CLI checks every login and resumes without manual input or extension-local Pi peers", () => {
+  const probes = requests.filter((request) => request.ping);
+  assert.deepEqual(probes.map(({ login }) => login).sort(), ["a", "b", "c"]);
+  for (const { body } of probes) {
+    assert.doesNotMatch(body, /AGENTS|PLAN|original conversation|powershell/u);
+    assert.equal(JSON.parse(body).tools, undefined);
+  }
+  const real = requests.filter((request) => !request.ping);
+  assert.deepEqual(
+    real.map(({ login }) => login),
+    ["a", "b"],
+  );
+  assert.match(real[1].body, /"continue"/);
+  assert.match(output, /resumed/);
 });

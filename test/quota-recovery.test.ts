@@ -101,7 +101,7 @@ test("even the failed account gets a ping and no reset time is inferred", async 
     assert.equal(result.status, "stopped");
     assert.deepEqual(attempted, fullPool);
     assert.equal((await h.selection.ensure()).revision, h.failed.revision);
-    assert.match(result.message, /All checked accounts reported a usage limit.*Send a new request to retry/);
+    assert.match(result.message, /Usage limit confirmed: 3\/3/);
     assert.doesNotMatch(JSON.stringify(result), /eligible at|hours|retryAt/);
   }));
 
@@ -151,6 +151,7 @@ test("an unexpected probe failure cannot prevent a verified account from being s
   }));
 
 for (const reason of ["credential", "authentication", "provider", "reply", "transport", "inference_timeout"] as const) {
+  const retryable = ["provider", "reply", "transport", "inference_timeout"].includes(reason);
   test(`a candidate's ${reason} failure does not prevent trying the remaining accounts`, async () =>
     fixture(async (h) => {
       const attempted: string[] = [];
@@ -169,7 +170,7 @@ for (const reason of ["credential", "authentication", "provider", "reply", "tran
         .createRecovery()
         .recover(await h.selection.ensure(), probe, signal, undefined, ready.round);
       assert.equal(stopped.status, "stopped");
-      assert.deepEqual(attempted, [...fullPool, ...fullPool]);
+      assert.deepEqual(attempted, [...fullPool, ...fullPool, ...(retryable ? ["first"] : [])]);
     }));
 
   test(`all candidates with ${reason} failures finish one sweep and late failures do not probe again`, async () =>
@@ -183,9 +184,10 @@ for (const reason of ["credential", "authentication", "provider", "reply", "tran
       const recovery = h.createRecovery();
       const stopped = await recovery.recover(h.failed, probe, signal);
       assert.equal(stopped.status, "stopped");
-      assert.deepEqual(attempted, fullPool);
+      const expected = retryable ? [...fullPool, "first", "second", "failed"] : fullPool;
+      assert.deepEqual(attempted, expected);
       assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), stopped);
-      assert.deepEqual(attempted, fullPool);
+      assert.deepEqual(attempted, expected);
       const token = await recovery.retryToken(h.failed, signal);
       assert.ok(token);
       assert.equal((await recovery.recover(h.failed, async () => "pong", signal, token)).status, "ready");
@@ -210,23 +212,25 @@ for (const reason of ["credential", "authentication", "provider", "reply", "tran
     }));
 }
 
-for (const reason of ["modules"] as const) {
-  test(`safe ${reason} failure is published to late waiters without another probe`, async () =>
-    fixture(async (h) => {
-      let probes = 0;
-      const failure = new QuotaRecoveryError(reason);
-      const probe = async () => {
-        probes++;
-        throw failure;
-      };
-      const signal = new AbortController().signal;
-      const result = await h.createRecovery().recover(h.failed, probe, signal);
-      assert.deepEqual(result, { status: "stopped", message: failure.message });
-      assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), result);
-      assert.equal(probes, fullPool.length);
-      assert.equal((await h.selection.ensure()).revision, h.failed.revision);
-    }));
-}
+test("permanent probe failures are counted once and shared with late waiters", async () =>
+  fixture(async (h) => {
+    const attempted: string[] = [];
+    const probe = async ({ account }: OpenAIPoolCandidate) => {
+      attempted.push(account);
+      if (account === "first") throw new QuotaRecoveryError("restricted");
+      if (account === "second") throw new QuotaRecoveryError("rejected");
+      throw new QuotaRecoveryError("modules");
+    };
+    const signal = new AbortController().signal;
+    const result = await h.createRecovery().recover(h.failed, probe, signal);
+    assert.equal(result.status, "stopped");
+    assert.match(result.message, /probe modules unavailable in Pi: 1/);
+    assert.match(result.message, /plan or workspace restrictions: 1/);
+    assert.match(result.message, /request rejected: 1/);
+    assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), result);
+    assert.deepEqual(attempted, fullPool);
+    assert.equal((await h.selection.ensure()).revision, h.failed.revision);
+  }));
 
 test("all accounts are probed while the real retry starts after the failed account", async () =>
   fixture(async (h) => {
@@ -331,6 +335,86 @@ test("cancellation reaches every in-flight probe and is published to waiters", a
     assert.equal((await task).status, "stopped");
     assert.equal((await waiter).status, "stopped");
     assert.deepEqual(aborted, fullPool);
+  }));
+
+test("a rechecked alternative wins over the original login and reports only final results if it too fails", async () =>
+  fixture(async (h) => {
+    const attempts: string[] = [];
+    const signal = new AbortController().signal;
+    const result = await h.createRecovery().recover(
+      h.failed,
+      async ({ account }) => {
+        attempts.push(account);
+        if (account === "second") throw new QuotaRecoveryError("authentication");
+        if (account === "first" && attempts.length <= fullPool.length) throw new QuotaRecoveryError("transport");
+        return "pong";
+      },
+      signal,
+    );
+    assert.equal(result.status, "ready");
+    assert.deepEqual(attempts, [...fullPool, "first", "failed"]);
+    const selected = await h.selection.ensure();
+    assert.equal(selected.account, "first");
+
+    const stopped = await h.createRecovery().recover(
+      selected,
+      async ({ account }) => {
+        attempts.push(account);
+        if (account === "second") throw new QuotaRecoveryError("authentication");
+        return account === "failed" ? "pong" : "quota";
+      },
+      signal,
+      undefined,
+      result.round,
+    );
+    assert.equal(stopped.status, "stopped");
+    assert.deepEqual(attempts, [...fullPool, "first", "failed", ...fullPool]);
+    assert.match(stopped.message, /usage limit: 1/);
+    assert.match(stopped.message, /authentication failed: 1/);
+    assert.match(stopped.message, /verified but skipped: 1/);
+  }));
+
+test("a cancelled recheck never publishes a selection", async () =>
+  fixture(async (h) => {
+    const controller = new AbortController();
+    const started = deferred<void>();
+    const attempts: string[] = [];
+    const task = h.createRecovery().recover(
+      h.failed,
+      async ({ account }, _credential, signal) => {
+        attempts.push(account);
+        if (account !== "failed") return "quota";
+        if (attempts.length === 1) return "pong";
+        started.resolve();
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+        return "pong";
+      },
+      controller.signal,
+    );
+    await started.promise;
+    controller.abort();
+    assert.equal((await task).status, "stopped");
+    assert.deepEqual(attempts, [...fullPool, "failed"]);
+    assert.deepEqual(await h.selection.ensure(), h.failed);
+  }));
+
+test("a new quota result invalidates an earlier pong and each login counts only once", async () =>
+  fixture(async (h) => {
+    const attempted: string[] = [];
+    const result = await h.createRecovery().recover(
+      h.failed,
+      async ({ account }) => {
+        attempted.push(account);
+        if (attempted.length === 1) return "pong";
+        if (account === "first" && attempted.length <= fullPool.length) throw new QuotaRecoveryError("transport");
+        return "quota";
+      },
+      new AbortController().signal,
+    );
+    assert.equal(result.status, "stopped");
+    assert.match(result.message, /Usage limit confirmed: 3\/3/);
+    assert.deepEqual(attempted, [...fullPool, "first", "failed"]);
+    assert.deepEqual(await h.selection.ensure(), h.failed);
   }));
 
 test("a verified replacement revision can initiate a later recovery round", async () =>
@@ -765,5 +849,6 @@ test("unified sweep covers OpenAI and Codex candidates and skips unsupported mod
         first.round,
       );
     assert.equal(stopped.status, "stopped");
-    assert.match(stopped.message, /No saved OpenAI or Codex account is eligible/);
+    assert.match(stopped.message, /usage limit: 4/);
+    assert.match(stopped.message, /unsupported: 1/);
   }));

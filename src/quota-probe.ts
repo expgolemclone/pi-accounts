@@ -4,7 +4,7 @@ import type { Api, Model, ModelAuth, ProviderStreams } from "@earendil-works/pi-
 import { type ExtensionContext, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { type AccountStore, credentialGeneration, type StoredCredential } from "./account-store.ts";
 import { type AccountProviderAdapter, type AccountProviderId, resolveProviderOAuth } from "./oauth.ts";
-import { captureQuotaEvidence, isPoolQuotaError } from "./quota-errors.ts";
+import { captureQuotaEvidence } from "./quota-errors.ts";
 import { QuotaRecoveryError } from "./quota-failure.ts";
 import { isNativePoolModel } from "./quota-tracking.ts";
 import { notifyRevokedLogin, refreshStoredAccountCredential } from "./runtime-auth.ts";
@@ -43,6 +43,14 @@ async function loadProbeModules(providerId: OpenAIPoolProviderId): Promise<Probe
   } catch {
     throw new QuotaRecoveryError("modules");
   }
+}
+
+function providerFailure(status: number | undefined, retryableStream = false): QuotaRecoveryError {
+  if (status === undefined) return new QuotaRecoveryError("transport");
+  if (status === 401 || status === 403) return new QuotaRecoveryError("authentication");
+  const transient =
+    status === 408 || status === 409 || status === 429 || status >= 500 || (status < 400 && retryableStream);
+  return new QuotaRecoveryError(transient ? "provider" : "rejected");
 }
 
 export async function runProbeProcess(
@@ -103,15 +111,13 @@ export async function runProbeProcess(
       throw new QuotaRecoveryError("reply");
     }
     if (terminal.stopReason === "error") {
-      if (evidence.limited() ?? isPoolQuotaError(terminal.errorMessage, providerId)) return "quota";
-      if (
-        status === 401 ||
-        status === 403 ||
-        (providerId === "openai-codex" && terminal.errorMessage?.includes("accountId"))
-      ) {
+      const cause = evidence.recoveryCause(terminal.errorMessage);
+      if (cause === "quota") return "quota";
+      if (cause === "restricted") throw new QuotaRecoveryError("restricted");
+      if (providerId === "openai-codex" && terminal.errorMessage?.includes("accountId")) {
         throw new QuotaRecoveryError("authentication");
       }
-      throw new QuotaRecoveryError(status === undefined ? "transport" : "provider");
+      throw providerFailure(status, ai.isRetryableAssistantError(terminal));
     }
     if (terminal.stopReason === "aborted") {
       throw new QuotaRecoveryError(signal.aborted ? "cancelled" : "inference_timeout");
@@ -121,9 +127,7 @@ export async function runProbeProcess(
     if (error instanceof QuotaRecoveryError) throw error;
     if (signal.aborted) throw new QuotaRecoveryError("cancelled");
     if (timeoutSignal.aborted) throw new QuotaRecoveryError("inference_timeout");
-    throw new QuotaRecoveryError(
-      status === 401 || status === 403 ? "authentication" : status === undefined ? "transport" : "provider",
-    );
+    throw providerFailure(status);
   }
 }
 
