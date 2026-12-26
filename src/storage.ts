@@ -115,30 +115,14 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
 
   async readAsync<T>(reader: (current: string | undefined) => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
-    if (!this.fileOrLockExistsForRead()) {
-      const result = await reader(undefined);
-      signal?.throwIfAborted();
-      return result;
+    // Writers publish by atomic rename. A quota sweep can hold the lock across
+    // many token refreshes, but only the first publication has no snapshot yet.
+    if (!pathEntryExists(this.filePath) && pathEntryExists(`${this.filePath}.lock`)) {
+      return this.withLockAsync(async (current) => ({ result: await reader(current) }), signal);
     }
-    let release: (() => Promise<void>) | undefined;
-    let compromisedError: Error | undefined;
-    const throwIfCompromised = () => {
-      if (compromisedError) throw compromisedError;
-    };
-
-    try {
-      release = await this.acquireLockAsync((error) => {
-        compromisedError = error;
-      }, signal);
-      throwIfCompromised();
-      signal?.throwIfAborted();
-      const result = await reader(readPrivateRegularFileIfExists(this.filePath));
-      throwIfCompromised();
-      signal?.throwIfAborted();
-      return result;
-    } finally {
-      if (release) await release().catch(() => undefined);
-    }
+    const result = await this.readSnapshot(reader);
+    signal?.throwIfAborted();
+    return result;
   }
 
   withLock<T>(mutator: (current: string | undefined) => StorageLockResult<T>): T {
@@ -277,7 +261,7 @@ function readPrivateRegularFileSnapshotWithRetry(filePath: string): string | und
     try {
       return readPrivateRegularFileIfExists(filePath);
     } catch (error) {
-      if (!isTransientWindowsAccessError(error)) throw error;
+      if (!(isNodeError(error) && error.code === "ESTALE") && !isTransientWindowsAccessError(error)) throw error;
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw error;
       Atomics.wait(syncSleepState, 0, 0, Math.min(SYNC_LOCK_RETRY_INTERVAL_MS, remainingMs));

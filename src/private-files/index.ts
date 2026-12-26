@@ -45,7 +45,7 @@ function accessPosix<T>(
       opened.uid !== before.uid ||
       opened.nlink !== before.nlink
     ) {
-      throw new Error("Private path changed while it was opened.");
+      throw Object.assign(new Error("Private path changed while it was opened."), { code: "ESTALE" });
     }
     const changed = (opened.mode & 0o7777n) !== BigInt(mode);
     if (changed) {
@@ -62,7 +62,7 @@ function accessPosix<T>(
       current.ino !== opened.ino ||
       after.nlink !== opened.nlink
     ) {
-      throw new Error("Private path changed during access.");
+      throw Object.assign(new Error("Private path changed during access."), { code: "ESTALE" });
     }
     return result;
   } finally {

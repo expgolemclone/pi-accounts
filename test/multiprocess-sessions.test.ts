@@ -75,6 +75,7 @@ async function fixture() {
   });
   return {
     actors,
+    store,
     probes: () => probes,
     cleanup: async () => {
       for (const actor of actors)
@@ -110,10 +111,16 @@ test("independent Pi sessions share one transient recheck; late failures resume 
     assert.equal(result.continuations, 1);
     assert.equal(result.text, "recovered");
   }
-  affected[2]?.child.send("release");
-  const late = await affected[2]?.result;
-  assert.deepEqual(late?.keys, ["a", "b"]);
-  assert.equal(late?.continuations, 1);
+  // A different process may already be refreshing another login when the late
+  // quota error arrives. Its write lock must not block the committed selection.
+  await h.store.updateProviderAsync("openai", async (state) => {
+    affected[2]?.child.send("release");
+    const late = await affected[2]?.result;
+    assert.deepEqual(late?.keys, ["a", "b"]);
+    assert.equal(late?.continuations, 1);
+    assert.equal(late?.text, "recovered");
+    return state;
+  });
   assert.equal(h.probes(), 3);
   const idle = actors[3];
   assert.ok(idle);

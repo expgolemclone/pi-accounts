@@ -445,8 +445,8 @@ test("async account reads abort while waiting for another file-lock owner", asyn
   }
 });
 
-test("async account reads reject contained lock compromise errors", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-accounts-store-compromised-read-"));
+test("async account writes reject a compromised lock without publishing", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-accounts-store-compromised-write-"));
   const file = join(dir, ACCOUNTS_FILE);
   try {
     await writeFile(file, "published", { mode: 0o600 });
@@ -461,21 +461,16 @@ test("async account reads reject contained lock compromise errors", async () => 
         update: 1_000,
         ...(onCompromised ? { onCompromised } : {}),
       });
-    let markReaderEntered: () => void = () => undefined;
-    const readerEntered = new Promise<void>((resolve) => {
-      markReaderEntered = resolve;
-    });
-    const read = backend.readAsync(async () => {
-      markReaderEntered();
+    const write = backend.withLockAsync(async () => {
+      await rm(`${file}.lock`, { recursive: true });
       await new Promise((resolve) => setTimeout(resolve, 1_200));
-      return "read";
+      return { result: undefined, next: "uncommitted" };
     });
-    await readerEntered;
-    await rm(`${file}.lock`, { recursive: true });
 
-    await assert.rejects(read, (error: unknown) => {
+    await assert.rejects(write, (error: unknown) => {
       return error instanceof Error && "code" in error && error.code === "ECOMPROMISED";
     });
+    assert.equal(await readFile(file, "utf8"), "published");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
