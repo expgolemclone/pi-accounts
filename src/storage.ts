@@ -11,8 +11,10 @@ import {
   rmSync,
   stat,
   statSync,
+  unwatchFile,
   utimes,
   utimesSync,
+  watchFile,
 } from "node:fs";
 import { dirname } from "node:path";
 import { ensurePrivateDirectorySync, readPrivateFileSync, writePrivateFileSync } from "./private-files/index.ts";
@@ -81,6 +83,7 @@ export type StorageLockOptions = {
 };
 
 export interface AccountStorageBackend {
+  watch?(listener: () => void): () => void;
   read<T>(reader: (current: string | undefined) => T): T;
   readSnapshot?<T>(reader: (current: string | undefined) => T): T;
   readAsync<T>(reader: (current: string | undefined) => Promise<T>, signal?: AbortSignal): Promise<T>;
@@ -97,6 +100,12 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
     private readonly filePath: string,
     private readonly options: { syncLockTimeoutMs?: number } = {},
   ) {}
+
+  watch(listener: () => void): () => void {
+    // Writes replace the file atomically. Watch the path, not the old inode.
+    watchFile(this.filePath, { interval: 1_000, persistent: false }, listener);
+    return () => unwatchFile(this.filePath, listener);
+  }
 
   read<T>(reader: (current: string | undefined) => T): T {
     if (!this.fileOrLockExistsForRead()) return reader(undefined);

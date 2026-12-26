@@ -69,6 +69,8 @@ async function fixture(
   const directory = await mkdtemp(join(tmpdir(), "accounts-shared-runtime-"));
   const store = new AccountStore(new FileAccountStorageBackend(join(directory, "accounts.json")));
   const selection = new OpenAISelection(store);
+  const recoveryBackend = new FileAccountStorageBackend(join(directory, "recovery.json"));
+  const recovery = new QuotaRecovery(store, selection, recoveryBackend);
   await store.updateProvider("openai", () => ({
     active: "a",
     accounts: Object.fromEntries(
@@ -109,7 +111,7 @@ async function fixture(
         });
         accountsExtension(pi, {
           store,
-          recoveryBackend: new FileAccountStorageBackend(join(directory, "recovery.json")),
+          recoveryBackend,
           providers: [provider],
           probe,
         });
@@ -156,6 +158,8 @@ async function fixture(
     store,
     directory,
     selection,
+    recovery,
+    recoveryBackend,
     session,
     manager,
     runtime,
@@ -643,9 +647,9 @@ test("a temporary provider error and a wrong reply recover without user input or
   });
 });
 
-// Advance only the scheduler, not OAuth expiry or real file-lock deadlines.
+// Shared deadlines use the wall clock, including across processes.
 function fakeRetryClock() {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
 }
 
 async function resumeAfter(session: Fixture["session"], delay: number) {
@@ -660,7 +664,7 @@ async function resumeAfter(session: Fixture["session"], delay: number) {
   await settled;
 }
 
-test("exhausted accounts resume once per hour until a fresh request succeeds", async () => {
+test("exhausted accounts resume every 20 minutes until a fresh request succeeds", async () => {
   const inputs: string[] = [];
   let probes = 0;
   const h = await fixture(
@@ -677,15 +681,16 @@ test("exhausted accounts resume once per hour until a fresh request succeeds", a
   await use(h, async ({ session, manager }) => {
     fakeRetryClock();
     await session.prompt("finish when quota returns");
-    for (let hour = 1; hour <= 2; hour++) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
       assert.equal(session.isIdle, true);
-      await vi.advanceTimersByTimeAsync(3_599_999);
-      assert.equal(inputs.length, hour);
-      assert.equal(probes, hour * 2);
+      await vi.advanceTimersByTimeAsync(1_199_999);
+      assert.equal(inputs.length, attempt);
+      assert.equal(probes, attempt * 2);
       await resumeAfter(session, 1);
-      assert.match(inputs[hour], /"continue"/);
+      assert.match(inputs[attempt], /"continue"/);
     }
     assert.equal(session.getLastAssistantText(), "quota reset");
+    assert.equal((await h.recovery.requestState(await h.selection.ensure())).waitId, undefined);
     await vi.advanceTimersByTimeAsync(7_200_000);
     assert.equal(inputs.length, 3);
     assert.equal(
@@ -693,6 +698,45 @@ test("exhausted accounts resume once per hour until a fresh request succeeds", a
         .length,
       2,
     );
+  });
+});
+
+test.each(["lost", "duplicate", "draft"])("%s wakeup never runs over user input or sends twice", async (mode) => {
+  let calls = 0;
+  const h = await fixture(
+    async () =>
+      ++calls === 1
+        ? new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 })
+        : completed("resumed"),
+    async () => "quota",
+  );
+  await use(h, async ({ session, selection, recovery, recoveryBackend }) => {
+    const stop = vi.fn();
+    const watch = vi.spyOn(recoveryBackend, "watch").mockReturnValue(stop);
+    fakeRetryClock();
+    await session.prompt("wait for someone else");
+    const notify = watch.mock.calls[0][0];
+    const current = await selection.ensure();
+    const { waitId } = await recovery.requestState(current);
+    assert.ok(waitId);
+    if (mode === "draft") {
+      const runner = session.extensionRunner;
+      runner.setUIContext({ ...runner.getUIContext(), getEditorText: () => "unsent" }, "tui");
+    }
+    await recovery.resume(waitId, current.revision, new AbortController().signal);
+    if (mode === "duplicate") {
+      const resumed = resumeAfter(session, 0);
+      notify();
+      notify();
+      await resumed;
+    } else if (mode === "lost") {
+      await resumeAfter(session, 1_200_000);
+    } else {
+      notify();
+    }
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    assert.equal(calls, mode === "draft" ? 1 : 2);
+    assert.equal(stop.mock.calls.length, 1);
   });
 });
 
@@ -776,7 +820,7 @@ test.each(["Escape", "shutdown"])(
       fakeRetryClock();
       await session.prompt("wait for quota");
       assert.ok(key);
-      assert.match(notify.mock.calls.at(-1)?.[0], /Automatic continue at/);
+      assert.match(notify.mock.calls.at(-1)?.[0], /Quota check at/);
       if (action === "Escape") key("\x1b");
       else await runner.emit({ type: "session_shutdown", reason: "quit" });
       assert.equal(key, undefined);
@@ -815,6 +859,7 @@ test("new input retries a stopped recovery immediately without reload or account
     assert.equal(requests, 3);
     assert.equal((await selection.ensure()).account, "b");
     assert.equal(session.getLastAssistantText(), "recovered on explicit retry");
+    assert.equal((await h.recovery.requestState(await selection.ensure())).waitId, undefined);
     assert.equal(
       manager
         .getEntries()
@@ -915,12 +960,7 @@ test.each([false, true])(
           advanced = true;
           const { failedRevision } = entry.details as { failedRevision: string };
           // Another process exhausts B while this session is about to continue on it.
-          const recovery = new QuotaRecovery(
-            h.store,
-            h.selection,
-            new FileAccountStorageBackend(join(h.directory, "recovery.json")),
-          );
-          const ready = await recovery.recover(
+          const ready = await h.recovery.recover(
             await h.selection.ensure(),
             async (name) => {
               probes.push(name.account);
@@ -1007,7 +1047,7 @@ test("an account used earlier in the session remains eligible for a later quota 
   });
 });
 
-test("when every real request hits quota despite successful pings, an hourly continue starts a fresh sweep", async () => {
+test("when every real request hits quota despite successful pings, a 20-minute retry starts a fresh sweep", async () => {
   let probes = 0;
   let requests = 0;
   const h = await fixture(
@@ -1026,7 +1066,7 @@ test("when every real request hits quota despite successful pings, an hourly con
     assert.equal(probes, 4);
     assert.equal(requests, 2);
     assert.equal(session.isIdle, true);
-    await vi.advanceTimersByTimeAsync(3_599_999);
+    await vi.advanceTimersByTimeAsync(1_199_999);
     assert.equal(requests, 2);
     await resumeAfter(session, 1);
     assert.equal(probes, 8);

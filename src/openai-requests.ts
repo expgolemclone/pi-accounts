@@ -14,7 +14,7 @@ import type { AccountStore, StoredCredential } from "./account-store.ts";
 import type { AccountProviderAdapter, AccountProviderId } from "./oauth.ts";
 import type { RecoveryTrigger } from "./quota-errors.ts";
 import { probeAccount } from "./quota-probe.ts";
-import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.ts";
+import { QUOTA_RETRY_MS, type QuotaRecovery, type QuotaWait, type RecoveryResult } from "./quota-recovery.ts";
 import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.ts";
 import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.ts";
 import { isAccountLockError } from "./storage.ts";
@@ -28,7 +28,9 @@ export type OpenAIRequestAuth = {
   targetStream?: ProviderStreams["streamSimple"];
 };
 
-type Retry = { reason: "quota"; failedRevision: string } | { reason: "interrupted" | "activation-lock" };
+type Retry =
+  | { reason: "quota"; failedRevision: string; wait?: QuotaWait }
+  | { reason: "interrupted" | "activation-lock" };
 
 // Some native streams report an abort as an error rather than a stop reason.
 const ABORTED_MESSAGE = /^(?:Error: |AbortError: )?(?:(?:The |This )?(?:operation|request) (?:was )?)?aborted\.?$/i;
@@ -76,10 +78,6 @@ export class OpenAIRequests {
       store,
       (ctx, selection, model, signal, trigger, retryToken, round) =>
         this.recover(ctx, selection, model, signal, trigger, retryToken, round),
-      (ctx, round) => {
-        const session = this.sessions.get(ctx.sessionManager);
-        if (session && session.sweep === round) session.sweep = undefined;
-      },
       (ctx) => {
         this.session(ctx).retry = { reason: "interrupted" };
       },
@@ -175,40 +173,56 @@ export class OpenAIRequests {
     const id = manager.getSessionId();
     const leaf = manager.getLeafId();
     const { provider, id: modelId } = model;
-    const delay = retry.reason === "quota" ? 3_600_000 : 600_000;
-    const at = new Date(Date.now() + delay).toLocaleTimeString();
+    const wait = retry.reason === "quota" ? retry.wait : undefined;
+    const at = wait?.at ?? Date.now() + (retry.reason === "quota" ? QUOTA_RETRY_MS : 600_000);
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout;
     let unsubscribe: (() => void) | undefined;
+    let unwatch: (() => void) | undefined;
     const cancel = () => {
       if (session.cancelTimer !== cancel) return;
       session.cancelTimer = undefined;
+      controller.abort();
       clearTimeout(timer);
+      unwatch?.();
       unsubscribe?.();
     };
-    const timer = setTimeout(() => {
-      if (session.cancelTimer !== cancel) return;
-      cancel();
+    const eligible = () =>
+      !controller.signal.aborted &&
+      session === this.sender &&
+      this.current(ctx) &&
+      manager.getSessionId() === id &&
+      manager.getLeafId() === leaf &&
+      ctx.model?.provider === provider &&
+      ctx.model.id === modelId &&
+      isNativePoolModel(ctx.model) &&
+      ctx.isIdle() &&
+      !ctx.hasPendingMessages() &&
+      !(ctx.mode === "tui" && ctx.ui.getEditorText().trim());
+    const attempt = async (trigger: "deadline" | "resumed") => {
       try {
-        if (
-          session !== this.sender ||
-          !this.current(ctx) ||
-          manager.getSessionId() !== id ||
-          manager.getLeafId() !== leaf ||
-          ctx.model?.provider !== provider ||
-          ctx.model.id !== modelId ||
-          !isNativePoolModel(ctx.model) ||
-          !ctx.isIdle() ||
-          ctx.hasPendingMessages() ||
-          (ctx.mode === "tui" && ctx.ui.getEditorText().trim())
-        )
-          return;
-        // Start a fresh run, not a continuation of the exhausted sweep. No locks or requests are kept alive.
+        if (!eligible()) return cancel();
+        if (trigger === "deadline" && wait) {
+          // A temporary storage failure must not strand an otherwise idle session.
+          const next = await this.recovery.claimRetry(wait, controller.signal).catch(() => Date.now() + 60_000);
+          // A notification or user input may have won the race while we held the election.
+          if (!eligible()) return cancel();
+          if (next !== undefined) return arm(next);
+        }
+        cancel();
         if (retry.reason === "quota") this.pi.sendMessage(quotaContinue(retry.failedRevision), { triggerTurn: true });
         else this.pi.sendUserMessage("continue");
       } catch {
         // SDK disposal can invalidate the context without a session_shutdown event.
+        cancel();
       }
-    }, delay).unref();
+    };
+    const arm = (deadline: number) => {
+      timer = setTimeout(() => attempt("deadline"), Math.max(0, deadline - Date.now())).unref();
+    };
     session.cancelTimer = cancel;
+    arm(at);
+    if (wait) unwatch = this.recovery.watchResume(wait.id, () => attempt("resumed"));
     if (ctx.mode === "tui") {
       unsubscribe = ctx.ui.onTerminalInput((data) => {
         if (!matchesKey(data, Key.escape)) return;
@@ -216,7 +230,11 @@ export class OpenAIRequests {
         ctx.ui.notify("Automatic continue cancelled.", "info");
       });
     }
-    ctx.ui.notify(`Automatic continue at ${at}.${unsubscribe ? " Press Escape to cancel." : ""}`, "warning");
+    const action = wait ? "Quota check" : "Automatic continue";
+    ctx.ui.notify(
+      `${action} at ${new Date(at).toLocaleTimeString()}.${unsubscribe ? " Press Escape to cancel." : ""}`,
+      "warning",
+    );
   }
 
   dispose(ctx: ExtensionContext): void {
@@ -271,14 +289,15 @@ export class OpenAIRequests {
         if (!dispatch) {
           throw new Error(`Shared OpenAI target stream for "${ready.targetProvider}" is unavailable.`);
         }
-        if (options?.signal && options.signal === ctx.signal) {
+        const conversation = options?.signal !== undefined && options.signal === ctx.signal;
+        if (conversation) {
           session.route = crossProvider ? { source: model.provider, target: ready.targetModel } : undefined;
         }
         const account = ready.selection.account;
         const credential = ready.credential;
         if (account !== null && credential) {
           const round = session.sweep;
-          const retryToken = round === undefined ? await this.recovery.retryToken(ready.selection, signal) : undefined;
+          const { retryToken, waitId } = await this.recovery.requestState(ready.selection, signal);
           signal.throwIfAborted();
           if (!this.current(ctx)) throw new Error("Accounts session was replaced before the request.");
           const tracked = this.tracker.wrap(
@@ -288,7 +307,17 @@ export class OpenAIRequests {
             signal,
             ready.selection,
             () => this.current(ctx) && session.inputRevision === inputRevision,
-            retryToken,
+            async () => {
+              if (session.sweep === round) session.sweep = undefined;
+              // Only a real agent response counts, not a probe, cache warmup or compaction.
+              if (!conversation || !waitId) return;
+              try {
+                await this.recovery.resume(waitId, ready.selection.revision, signal);
+              } catch {
+                // Never turn a successful response into a failure. Waiters retain their timer.
+              }
+            },
+            round === undefined ? retryToken : undefined,
             round,
           );
           return tracked(dispatch)(ready.targetModel, context, next);
@@ -369,7 +398,8 @@ export class OpenAIRequests {
           return;
         session.compactionFailed = false;
         if (result.status === "stopped") {
-          if (result.retry === "quota") session.retry = { reason: "quota", failedRevision: pending.revision };
+          if (result.retry === "quota")
+            session.retry = { reason: "quota", failedRevision: pending.revision, wait: result.wait };
           if (result.retry === "locked") session.retry = { reason: "interrupted" };
           ctx.ui.notify(result.message, "warning");
           return;

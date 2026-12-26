@@ -97,10 +97,8 @@ async function fixture() {
   return {
     store,
     selection,
-    retryToken: () =>
-      new QuotaRecovery(store, selection, new FileAccountStorageBackend(join(directory, "recovery.json"))).retryToken(
-        failed,
-      ),
+    failed,
+    recovery: new QuotaRecovery(store, selection, new FileAccountStorageBackend(join(directory, "recovery.json"))),
     actors: Array.from({ length: 4 }, () => start()),
     probes: () => probes,
     cleanup: async () => {
@@ -145,7 +143,7 @@ test("new requests in independent processes elect just one fresh representative 
   first.run({ quota: true });
   assert.equal((await first.result).status, "stopped");
   assert.equal(h.probes(), 2);
-  const token = await h.retryToken();
+  const { retryToken: token } = await h.recovery.requestState(h.failed);
   assert.ok(token);
   for (const actor of actors) actor.run({ retryToken: token });
   const results = await Promise.all(actors.map((actor) => actor.result));

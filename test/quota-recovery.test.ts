@@ -3,12 +3,12 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { AccountStore, type StoredCredential } from "../src/account-store.js";
 import { QuotaRecoveryError } from "../src/quota-failure.js";
 import { QuotaRecovery } from "../src/quota-recovery.js";
 import { type OpenAIPoolCandidate, OpenAISelection } from "../src/shared-selection.js";
-import { FileAccountStorageBackend } from "../src/storage.js";
+import { FileAccountStorageBackend, InMemoryAccountStorageBackend } from "../src/storage.js";
 
 const credential = (id: string): StoredCredential => ({
   type: "oauth",
@@ -55,7 +55,7 @@ test("reading a missing recovery token creates no runtime file or directory", as
   fixture(async (h) => {
     const path = join(h.recoveryFile, "missing", "recovery.json");
     const recovery = new QuotaRecovery(h.store, h.selection, new FileAccountStorageBackend(path));
-    assert.equal(await recovery.retryToken(h.failed), undefined);
+    assert.equal((await recovery.requestState(h.failed)).retryToken, undefined);
     assert.equal(existsSync(h.recoveryFile), false);
   }));
 
@@ -104,6 +104,58 @@ test("even the failed account gets a ping and no reset time is inferred", async 
     assert.match(result.message, /Usage limit confirmed: 3\/3/);
     assert.equal(result.retry, "quota");
     assert.doesNotMatch(JSON.stringify(result), /eligible at|hours|retryAt/);
+  }));
+
+test("one real request per interval, even across repeated limits and a missing representative", async () =>
+  fixture(async (h) => {
+    const backend = new InMemoryAccountStorageBackend();
+    const recovery = () => new QuotaRecovery(h.store, h.selection, backend);
+    const signal = new AbortController().signal;
+    const exhausted = await recovery().recover(h.failed, async () => "quota", signal);
+    assert.ok(exhausted.status === "stopped" && exhausted.wait);
+    const wait = exhausted.wait;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(wait.at - 1);
+    assert.equal(await recovery().claimRetry(wait, signal), wait.at);
+    const elect = async (now: number) => {
+      vi.setSystemTime(now);
+      const claims = await Promise.all(Array.from({ length: 5 }, () => recovery().claimRetry(wait, signal)));
+      assert.equal(claims.filter((at) => at === undefined).length, 1);
+      assert.ok(claims.every((at) => at === undefined || at === now + 1_200_000));
+    };
+    await elect(wait.at);
+    const started = deferred<void>();
+    const release = deferred<"quota">();
+    const abandoned = recovery().recover(
+      h.failed,
+      async () => {
+        started.resolve();
+        return release.promise;
+      },
+      signal,
+      (await recovery().requestState(h.failed)).retryToken,
+    );
+    await started.promise;
+    await elect(wait.at + 1_200_000);
+    release.resolve("quota");
+    assert.equal((await abandoned).status, "stopped");
+
+    const { retryToken } = await recovery().requestState(h.failed);
+    assert.equal(retryToken, undefined);
+    const ready = await recovery().recover(h.failed, async () => "pong", signal, retryToken);
+    assert.equal(ready.status, "ready");
+    const selected = await h.selection.ensure();
+    // Neither a ping nor a late success on the superseded login wakes anyone.
+    await recovery().resume(wait.id, h.failed.revision, signal);
+    assert.equal((await recovery().requestState(selected)).waitId, wait.id);
+    await recovery().resume(wait.id, selected.revision, signal);
+    assert.equal(await recovery().claimRetry(wait, signal), undefined);
+
+    const again = await recovery().recover(selected, async () => "quota", signal);
+    assert.ok(again.status === "stopped" && again.wait);
+    assert.notEqual(again.wait.id, wait.id);
+    await recovery().resume(wait.id, selected.revision, signal);
+    assert.equal((await recovery().requestState(selected)).waitId, again.wait.id);
   }));
 
 test("the sweep deadline reserves time for every candidate in a larger pool", async () =>
@@ -198,7 +250,7 @@ for (const reason of [
       assert.deepEqual(attempted, expected);
       assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), stopped);
       assert.deepEqual(attempted, expected);
-      const token = await recovery.retryToken(h.failed, signal);
+      const token = (await recovery.requestState(h.failed, signal)).retryToken;
       assert.ok(token);
       assert.equal((await recovery.recover(h.failed, async () => "pong", signal, token)).status, "ready");
     }));
@@ -678,7 +730,7 @@ test("a fresh native request can restart a stopped round immediately; concurrent
   fixture(async (h) => {
     const recovery = h.createRecovery();
     const signal = new AbortController().signal;
-    assert.equal(await recovery.retryToken(h.failed, signal), undefined);
+    assert.equal((await recovery.requestState(h.failed, signal)).retryToken, undefined);
     const attempted: string[] = [];
     const quota = async (candidate: OpenAIPoolCandidate) => {
       attempted.push(candidate.account);
@@ -686,7 +738,7 @@ test("a fresh native request can restart a stopped round immediately; concurrent
     };
     const first = await recovery.recover(h.failed, quota, signal);
     assert.equal(first.status, "stopped");
-    const token = await recovery.retryToken(h.failed, signal);
+    const token = (await recovery.requestState(h.failed, signal)).retryToken;
     assert.ok(token);
     assert.deepEqual(await recovery.recover(h.failed, quota, signal), first);
     assert.deepEqual(attempted, fullPool);
@@ -701,13 +753,13 @@ test("a fresh native request can restart a stopped round immediately; concurrent
     const leader = recovery.recover(h.failed, probe, signal, token);
     await started.promise;
     // Capturing during an active round never authorizes restarting it afterward.
-    assert.equal(await h.createRecovery().retryToken(h.failed, signal), undefined);
+    assert.equal((await h.createRecovery().requestState(h.failed, signal)).retryToken, undefined);
     const waiter = h.createRecovery().recover(h.failed, probe, signal, token);
     release.resolve("quota");
     const results = await Promise.all([leader, waiter]);
     assert.deepEqual(results[0], results[1]);
     assert.deepEqual(attempted, [...fullPool, ...fullPool]);
-    const nextToken = await recovery.retryToken(h.failed, signal);
+    const nextToken = (await recovery.requestState(h.failed, signal)).retryToken;
     assert.ok(nextToken);
     assert.notEqual(nextToken, token);
     assert.deepEqual(await recovery.recover(h.failed, quota, signal, token), results[0]);
@@ -752,7 +804,7 @@ test("a delayed waiter stops safely when a fresh request has already replaced it
     releaseProbe.resolve("quota");
     assert.equal((await leader).status, "stopped");
     const recovery = h.createRecovery();
-    const token = await recovery.retryToken(h.failed, signal);
+    const token = (await recovery.requestState(h.failed, signal)).retryToken;
     const ready = await recovery.recover(h.failed, async () => "pong", signal, token);
     assert.equal(ready.status, "ready");
     releaseWaiter.resolve();
@@ -782,7 +834,7 @@ test("old stopped records do not impose a waiting period and unknown recovery fi
       }),
     );
     const recovery = h.createRecovery();
-    const token = await recovery.retryToken(h.failed, signal);
+    const token = (await recovery.requestState(h.failed, signal)).retryToken;
     assert.equal(token, "old-runtime");
     const result = await recovery.recover(h.failed, async () => "pong", signal, token);
     assert.equal(result.status, "ready");
@@ -801,7 +853,7 @@ test.each([1, 2])(
         }),
       );
       const recovery = h.createRecovery();
-      assert.equal(await recovery.retryToken(h.failed), undefined);
+      assert.equal((await recovery.requestState(h.failed)).retryToken, undefined);
       assert.equal(
         (await recovery.recover(h.failed, async () => "pong", new AbortController().signal)).status,
         "ready",
@@ -817,7 +869,7 @@ test.each(["{", "[]", '{"version":4,"rounds":{}}', '{"version":3,"rounds":{"inva
       await writeFile(h.recoveryFile, raw);
       const recovery = h.createRecovery();
       const signal = new AbortController().signal;
-      await assert.rejects(recovery.retryToken(h.failed, signal));
+      await assert.rejects(recovery.requestState(h.failed, signal));
       await assert.rejects(recovery.recover(h.failed, async () => "pong", signal));
       assert.equal(await readFile(h.recoveryFile, "utf8"), raw);
     }),

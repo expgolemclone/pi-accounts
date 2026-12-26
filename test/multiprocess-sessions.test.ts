@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, test } from "vitest";
+import { afterEach, beforeEach, test } from "vitest";
 import { AccountStore } from "../src/account-store.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
 
@@ -46,6 +46,8 @@ async function fixture() {
     const closed = once(child, "close");
     const ready = deferred<void>();
     const request = deferred<void>();
+    const waiting = deferred<void>();
+    const retried = deferred<void>();
     const result = deferred<Result>();
     let failure: Error | undefined;
     child.on("error", (error) => {
@@ -54,12 +56,16 @@ async function fixture() {
       request.resolve();
       result.resolve({ kind: "failed", keys: [], continuations: 0, text: "" });
     });
+    let requests = 0;
     child.on("message", (value: unknown) => {
       const message = value as Result & { key?: string };
       if (message.kind === "boot") child.send(directory);
       else if (message.kind === "ready") ready.resolve();
-      else if (message.kind === "request" && message.key === "a") request.resolve();
-      else if (message.kind === "probe") probes++;
+      else if (message.kind === "waiting") waiting.resolve();
+      else if (message.kind === "request" && message.key === "a") {
+        request.resolve();
+        if (++requests === 2) retried.resolve();
+      } else if (message.kind === "probe") probes++;
       else if (message.kind === "result" || message.kind === "failed") result.resolve(message);
     });
     return {
@@ -67,6 +73,8 @@ async function fixture() {
       closed,
       ready: ready.promise,
       request: request.promise,
+      waiting: waiting.promise,
+      retried: retried.promise,
       result: result.promise,
       check: () => {
         if (failure) throw failure;
@@ -87,12 +95,12 @@ async function fixture() {
 }
 
 let h: Awaited<ReturnType<typeof fixture>>;
-beforeAll(async () => {
+beforeEach(async () => {
   h = await fixture();
   await Promise.all(h.actors.map((actor) => actor.ready));
   for (const actor of h.actors) actor.check();
 });
-afterAll(async () => {
+afterEach(async () => {
   await h?.cleanup();
 });
 
@@ -130,4 +138,32 @@ test("independent Pi sessions share one transient recheck; late failures resume 
   assert.equal(adopted.continuations, 0);
   assert.equal(h.probes(), 3);
   await Promise.all(actors.map((actor) => actor.closed));
+});
+
+test.each(["manual", "takeover"])("%s success wakes every waiting process exactly once", async (mode) => {
+  const actors = [...h.actors];
+  for (const actor of actors) actor.child.send("wait");
+  await Promise.all(actors.map((actor) => actor.request));
+  for (const actor of actors) actor.child.send("release");
+  await Promise.all(actors.map((actor) => actor.waiting));
+  assert.equal(h.probes(), 2);
+
+  if (mode === "takeover") {
+    const leader = actors.shift();
+    assert.ok(leader);
+    leader.child.send("hold");
+    await leader.retried;
+    leader.child.kill();
+    await leader.closed;
+  }
+  // Nobody advances the clocks in the other processes. Only the shared success can wake them.
+  actors[0].child.send(mode);
+  const results = await Promise.all(actors.map((actor) => actor.result));
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.kind, "result");
+    assert.deepEqual(result.keys, ["a", "a"]);
+    assert.equal(result.continuations, mode === "manual" && i === 0 ? 0 : 1);
+    assert.equal(result.text, "quota reset");
+  }
+  assert.equal(h.probes(), 2);
 });

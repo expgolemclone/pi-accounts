@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { InMemoryCredentialStore, InMemoryModelsStore, type ProviderStreams } from "@earendil-works/pi-ai";
 import {
@@ -38,10 +39,17 @@ process.once("message", async (directory: string) => {
     const native = (await import(moduleId)) as ProviderStreams;
     const keys: string[] = [];
     let checkedB = false;
+    let exhaustPool = false;
+    let holdRetry = false;
     globalThis.fetch = async (input, init) => {
       const key = new Request(input, init).headers.get("authorization") === "Bearer offline-a" ? "a" : "b";
       keys.push(key);
       send({ kind: "request", key });
+      if (exhaustPool && keys.length > 1) {
+        mock.timers.reset();
+        if (holdRetry) await new Promise(() => {});
+        return completed("quota reset");
+      }
       if (key === "a") {
         await released;
         return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
@@ -61,6 +69,10 @@ process.once("message", async (directory: string) => {
       extensionFactories: [
         (pi) => {
           pi.registerProvider("openai", { api: "openai-responses", streamSimple: native.streamSimple });
+          pi.on("agent_settled", () => {
+            // Advance only the waiting session, after the initial sweep has released its locks.
+            if (exhaustPool && keys.length === 1) mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+          });
           accountsExtension(pi, {
             store,
             recoveryBackend: new FileAccountStorageBackend(join(directory, "recovery.json")),
@@ -82,7 +94,7 @@ process.once("message", async (directory: string) => {
             probe: async (_store, _adapters, _ctx, _model, candidate) => {
               send({ kind: "probe" });
               await delay(50);
-              if (candidate.account === "a") return "quota";
+              if (exhaustPool || candidate.account === "a") return "quota";
               if (!checkedB) {
                 checkedB = true;
                 throw new QuotaRecoveryError("transport");
@@ -129,10 +141,27 @@ process.once("message", async (directory: string) => {
     send({ kind: "ready" });
     await new Promise<void>((resolve) =>
       process.on("message", (message) => {
-        if (message === "run") resolve();
+        if (message === "wait") exhaustPool = true;
+        if (message === "run" || message === "wait") resolve();
       }),
     );
     await session.prompt("offline original");
+    if (exhaustPool) {
+      const active = session;
+      await new Promise<void>((resolve, reject) => {
+        active.subscribe((event) => {
+          if (event.type === "agent_settled") resolve();
+        });
+        process.on("message", (command) => {
+          if (command === "manual") void active.prompt("continue").catch(reject);
+          if (command === "hold" || command === "takeover") {
+            holdRetry = command === "hold";
+            mock.timers.tick(holdRetry ? 1_200_000 : 2_401_000);
+          }
+        });
+        send({ kind: "waiting" });
+      });
+    }
     const continuations = manager
       .getEntries()
       .filter((entry) => entry.type === "custom_message" && entry.customType === "accounts:quota-continue").length;

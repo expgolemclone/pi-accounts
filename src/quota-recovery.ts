@@ -19,9 +19,12 @@ import {
 } from "./shared-selection.ts";
 import { type AccountStorageBackend, FileAccountStorageBackend, isAccountLockError } from "./storage.ts";
 
+export const QUOTA_RETRY_MS = 20 * 60_000;
+export type QuotaWait = { id: string; at: number };
+
 export type RecoveryResult =
   | { status: "ready"; revision: string; round: string }
-  | { status: "stopped"; message: string; retry?: "quota" | "locked" };
+  | { status: "stopped"; message: string; retry?: "quota" | "locked"; wait?: QuotaWait };
 type Round = {
   // Ownership spans the sweep; the selection revision fences each representative.
   owner: string;
@@ -35,7 +38,7 @@ type Round = {
 };
 type Pool = ReturnType<typeof listOpenAIPoolAccounts>;
 type Election = { id: string; round: Round; pool?: Pool };
-type RecoveryData = { version: 3; rounds: Record<string, Round>; [key: string]: unknown };
+type RecoveryData = { version: 3; rounds: Record<string, Round>; quota?: QuotaWait; [key: string]: unknown };
 export type CandidateProbe = (
   candidate: OpenAIPoolCandidate,
   credential: StoredCredential,
@@ -94,7 +97,7 @@ function stopped(checks: Check[], round: Round): RecoveryResult {
     };
   }
   // A small ping can succeed even when every real request has hit its usage limit.
-  // Never turn a plan restriction or an inconclusive check into an hourly retry.
+  // Never turn a plan restriction or an inconclusive check into a scheduled retry.
   if (
     round.quotaOnly &&
     counts.has("pong") &&
@@ -129,11 +132,24 @@ function isValidCandidate(value: unknown): value is OpenAIPoolCandidate {
   );
 }
 
+function validWait(value: QuotaWait | undefined): boolean {
+  return (
+    value === undefined ||
+    (!!value && typeof value.id === "string" && !!value.id && Number.isSafeInteger(value.at) && value.at >= 0)
+  );
+}
+
 function parse(raw: string | undefined): RecoveryData {
   const value = raw === undefined ? { version: 3, rounds: {} } : JSON.parse(raw);
   // This is transient coordination state, not account data. Discard obsolete rounds.
   if (value?.version === 1 || value?.version === 2) return { version: 3, rounds: {} };
-  if (value?.version !== 3 || !value.rounds || typeof value.rounds !== "object" || Array.isArray(value.rounds)) {
+  if (
+    value?.version !== 3 ||
+    !value.rounds ||
+    typeof value.rounds !== "object" ||
+    Array.isArray(value.rounds) ||
+    !validWait(value.quota)
+  ) {
     throw new Error("Invalid accounts recovery.json.");
   }
   const rounds = Object.create(null) as Record<string, Round>;
@@ -161,6 +177,7 @@ function parse(raw: string | undefined): RecoveryData {
             ? typeof round.result.revision !== "string" || !round.result.revision || round.result.round !== id
             : round.result.status !== "stopped" ||
               typeof round.result.message !== "string" ||
+              !validWait(round.result.wait) ||
               (round.result.retry !== undefined && round.result.retry !== "quota" && round.result.retry !== "locked"))))
     ) {
       throw new Error("Invalid accounts recovery.json.");
@@ -181,11 +198,56 @@ export class QuotaRecovery {
     private readonly timeoutMs?: number,
   ) {}
 
-  /** Only a request begun after a stopped round may authorize a fresh sweep. */
-  async retryToken(selection: SharedSelection, signal?: AbortSignal): Promise<string | undefined> {
+  /** Only a request started after exhaustion may restart a sweep or wake its waiters. */
+  async requestState(selection: SharedSelection, signal?: AbortSignal) {
     return this.backend.readAsync(async (raw) => {
-      const round = parse(raw).rounds[selection.revision];
-      return round?.result?.status === "stopped" ? round.owner : undefined;
+      const data = parse(raw);
+      const round = data.rounds[selection.revision];
+      return { retryToken: round?.result?.status === "stopped" ? round.owner : undefined, waitId: data.quota?.id };
+    }, signal);
+  }
+
+  async resume(waitId: string, revision: string, signal: AbortSignal): Promise<void> {
+    await this.backend.withLockAsync(async (raw) => {
+      const data = parse(raw);
+      if (data.quota?.id !== waitId || readSharedSelection(await this.store.readAsync(signal))?.revision !== revision)
+        return { result: undefined };
+      delete data.quota;
+      return { result: undefined, next: `${JSON.stringify(data, null, 2)}\n` };
+    }, signal);
+  }
+
+  watchResume(waitId: string, resume: () => void): (() => void) | undefined {
+    const check = () => {
+      try {
+        if (this.backend.readSnapshot?.((raw) => raw !== undefined && parse(raw).quota?.id !== waitId)) resume();
+      } catch {
+        // A missed change or transient read error is also checked at the next deadline.
+      }
+    };
+    // Subscribe before the first read so a success during agent_settled isn't lost.
+    queueMicrotask(check);
+    try {
+      return this.backend.watch?.(check);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Reserve just one attempt per interval. No owner has to survive until the next one. */
+  async claimRetry(wait: QuotaWait, signal: AbortSignal): Promise<number | undefined> {
+    return this.backend.withLockAsync<number | undefined>(async (raw) => {
+      const data = parse(raw);
+      if (raw !== undefined && data.quota?.id !== wait.id) return { result: undefined };
+      const now = Date.now();
+      if (data.quota && data.quota.at > now) return { result: data.quota.at };
+      // A previous winner may have died in its sweep. Don't let its expired round
+      // consume the next real retry or publish over the new representative.
+      for (const [id, round] of Object.entries(data.rounds)) {
+        if (!round.result && round.deadline <= now) delete data.rounds[id];
+      }
+      data.quota = { id: wait.id, at: now + QUOTA_RETRY_MS };
+      return { result: undefined, next: `${JSON.stringify(data, null, 2)}\n` };
     }, signal);
   }
 
@@ -288,6 +350,12 @@ export class QuotaRecovery {
       if (!current || current.owner !== round.owner || current.revision !== round.revision)
         return { result: SUPERSEDED_ROUND };
       if (current.result) return { result: current.result };
+      if (result.status === "stopped" && result.retry === "quota") {
+        const now = Date.now();
+        data.quota ??= { id: randomUUID(), at: now + QUOTA_RETRY_MS };
+        if (data.quota.at <= now) data.quota.at = now + QUOTA_RETRY_MS;
+        result = { ...result, wait: data.quota };
+      }
       current.result = result;
       return { result, next: `${JSON.stringify(data, null, 2)}\n` };
     });

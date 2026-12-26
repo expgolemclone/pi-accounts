@@ -54,7 +54,6 @@ export class QuotaTracker {
       retryToken?: string,
       round?: string,
     ) => Promise<void>,
-    private readonly succeeded: (ctx: ExtensionContext, round: string | undefined) => void,
     private readonly locked: (ctx: ExtensionContext) => void,
   ) {}
 
@@ -65,6 +64,7 @@ export class QuotaTracker {
     signal: AbortSignal,
     selection: SharedSelection,
     isOperationCurrent: () => boolean,
+    succeeded: () => Promise<void>,
     retryToken?: string,
     round?: string,
   ): StreamWrapper {
@@ -112,10 +112,9 @@ export class QuotaTracker {
             }
           }
         };
-        const succeeded = this.succeeded;
         return (async function* () {
           for await (const event of source) {
-            if (event.type === "done" && !signal.aborted && isOperationCurrent()) succeeded(ctx, round);
+            if (event.type === "done" && !signal.aborted && isOperationCurrent()) await succeeded();
             if (event.type === "error" && event.error.stopReason === "error") {
               const cause = evidence.recoveryCause(event.error.errorMessage);
               if (cause) await recover(cause);
