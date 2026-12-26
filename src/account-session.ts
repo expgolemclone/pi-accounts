@@ -12,7 +12,7 @@ export type ProviderSessionState = {
   result?: EnsureActiveProviderAuthResult;
   appliedIdentity?: string;
   appliedSharedRevision?: string;
-  abortTurn: boolean;
+  abortTurn?: "blocked" | "locked";
   syncTask?: Promise<EnsureActiveProviderAuthResult>;
   pendingSync?: Promise<EnsureActiveProviderAuthResult>;
   startupTask?: Promise<EnsureActiveProviderAuthResult>;
@@ -41,7 +41,7 @@ export class SessionSelectionOwner {
     this.providers = new Map(
       createCoordinators(this.signal).map((coordinator) => [
         coordinator.provider.id,
-        { coordinator, selectionRevision: 0, activationRequest: 0, abortTurn: false, started: false },
+        { coordinator, selectionRevision: 0, activationRequest: 0, started: false },
       ]),
     );
   }

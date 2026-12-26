@@ -9,12 +9,15 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Key, matchesKey } from "@earendil-works/pi-tui";
 import type { AccountStore, StoredCredential } from "./account-store.ts";
 import type { AccountProviderAdapter, AccountProviderId } from "./oauth.ts";
+import type { RecoveryTrigger } from "./quota-errors.ts";
 import { probeAccount } from "./quota-probe.ts";
 import type { QuotaRecovery, RecoveryResult } from "./quota-recovery.ts";
 import { isNativePoolModel, QuotaTracker, type StreamWrapper } from "./quota-tracking.ts";
 import type { OpenAIPoolProviderId, SharedSelection } from "./shared-selection.ts";
+import { isAccountLockError } from "./storage.ts";
 
 export type OpenAIRequestAuth = {
   selection: SharedSelection;
@@ -25,10 +28,21 @@ export type OpenAIRequestAuth = {
   targetStream?: ProviderStreams["streamSimple"];
 };
 
+type Retry = { reason: "quota"; failedRevision: string } | { reason: "interrupted" | "activation-lock" };
+
+// Some native streams report an abort as an error rather than a stop reason.
+const ABORTED_MESSAGE = /^(?:Error: |AbortError: )?(?:(?:The |This )?(?:operation|request) (?:was )?)?aborted\.?$/i;
+
+function quotaContinue(failedRevision: string) {
+  return { customType: "accounts:quota-continue", content: "continue", display: true, details: { failedRevision } };
+}
+
 type Pending = { revision: string; controller: AbortController; outcome?: RecoveryResult; completion?: Promise<void> };
 type SessionRequests = {
   tail: Promise<void>;
   pending?: Pending;
+  retry?: Retry;
+  cancelTimer?: () => void;
   inputRevision: number;
   sent?: string;
   compactionFailed?: boolean;
@@ -40,6 +54,7 @@ type SessionRequests = {
 export class OpenAIRequests {
   private readonly sessions = new WeakMap<object, SessionRequests>();
   private readonly tracker: QuotaTracker;
+  private sender?: SessionRequests;
 
   constructor(
     private readonly pi: ExtensionAPI,
@@ -59,11 +74,14 @@ export class OpenAIRequests {
   ) {
     this.tracker = new QuotaTracker(
       store,
-      (ctx, selection, model, signal, retryToken, round) =>
-        this.recover(ctx, selection, model, signal, retryToken, round),
+      (ctx, selection, model, signal, trigger, retryToken, round) =>
+        this.recover(ctx, selection, model, signal, trigger, retryToken, round),
       (ctx, round) => {
         const session = this.sessions.get(ctx.sessionManager);
         if (session && session.sweep === round) session.sweep = undefined;
+      },
+      (ctx) => {
+        this.session(ctx).retry = { reason: "interrupted" };
       },
     );
   }
@@ -73,6 +91,7 @@ export class OpenAIRequests {
     selection: SharedSelection,
     model: Model<Api>,
     signal: AbortSignal,
+    trigger: RecoveryTrigger,
     retryToken?: string,
     round?: string,
   ): Promise<void> {
@@ -98,6 +117,7 @@ export class OpenAIRequests {
         operation,
         retryToken,
         round,
+        trigger,
       )
       .then((outcome) => {
         pending.outcome = outcome;
@@ -117,30 +137,91 @@ export class OpenAIRequests {
     return session;
   }
 
+  bind(ctx: ExtensionContext): void {
+    // The factory's pi.send* actions target only the most recently bound runner.
+    this.sender?.cancelTimer?.();
+    this.sender = this.session(ctx);
+  }
+
   cancel(ctx: ExtensionContext, resetSweep = false): void {
+    this.cancelRecovery(ctx, resetSweep);
     const session = this.sessions.get(ctx.sessionManager);
-    session?.pending?.controller.abort();
-    if (session) {
-      session.pending = undefined;
-      session.compactionFailed = false;
-      if (resetSweep) session.sweep = undefined;
-      session.inputRevision++;
-    }
+    if (session) session.inputRevision++;
   }
 
   /** Reset the old recovery without invalidating a request still preparing its credentials. */
-  cancelRecovery(ctx: ExtensionContext): void {
+  cancelRecovery(ctx: ExtensionContext, resetSweep = true): void {
     const session = this.sessions.get(ctx.sessionManager);
-    session?.pending?.controller.abort();
-    if (session) {
-      session.pending = undefined;
-      session.compactionFailed = false;
-      session.sweep = undefined;
+    if (!session) return;
+    session.pending?.controller.abort();
+    session.pending = undefined;
+    session.compactionFailed = false;
+    session.retry = undefined;
+    session.cancelTimer?.();
+    if (resetSweep) session.sweep = undefined;
+  }
+
+  beginTurn(ctx: ExtensionContext, locked: boolean): void {
+    // Pi marks our own fail-closed ctx.abort() just like Escape and skips agent_before_settle.
+    // A new native retry or queued turn supersedes any earlier interruption.
+    this.session(ctx).retry = locked && !ctx.signal?.aborted ? { reason: "activation-lock" } : undefined;
+  }
+
+  private schedule(ctx: ExtensionContext, session: SessionRequests, retry: Retry): void {
+    const model = ctx.model;
+    if (session !== this.sender || !model || !isNativePoolModel(model) || ctx.hasPendingMessages()) return;
+    session.cancelTimer?.();
+    const manager = ctx.sessionManager;
+    const id = manager.getSessionId();
+    const leaf = manager.getLeafId();
+    const { provider, id: modelId } = model;
+    const delay = retry.reason === "quota" ? 3_600_000 : 600_000;
+    const at = new Date(Date.now() + delay).toLocaleTimeString();
+    let unsubscribe: (() => void) | undefined;
+    const cancel = () => {
+      if (session.cancelTimer !== cancel) return;
+      session.cancelTimer = undefined;
+      clearTimeout(timer);
+      unsubscribe?.();
+    };
+    const timer = setTimeout(() => {
+      if (session.cancelTimer !== cancel) return;
+      cancel();
+      try {
+        if (
+          session !== this.sender ||
+          !this.current(ctx) ||
+          manager.getSessionId() !== id ||
+          manager.getLeafId() !== leaf ||
+          ctx.model?.provider !== provider ||
+          ctx.model.id !== modelId ||
+          !isNativePoolModel(ctx.model) ||
+          !ctx.isIdle() ||
+          ctx.hasPendingMessages() ||
+          (ctx.mode === "tui" && ctx.ui.getEditorText().trim())
+        )
+          return;
+        // Start a fresh run, not a continuation of the exhausted sweep. No locks or requests are kept alive.
+        if (retry.reason === "quota") this.pi.sendMessage(quotaContinue(retry.failedRevision), { triggerTurn: true });
+        else this.pi.sendUserMessage("continue");
+      } catch {
+        // SDK disposal can invalidate the context without a session_shutdown event.
+      }
+    }, delay).unref();
+    session.cancelTimer = cancel;
+    if (ctx.mode === "tui") {
+      unsubscribe = ctx.ui.onTerminalInput((data) => {
+        if (!matchesKey(data, Key.escape)) return;
+        cancel();
+        ctx.ui.notify("Automatic continue cancelled.", "info");
+      });
     }
+    ctx.ui.notify(`Automatic continue at ${at}.${unsubscribe ? " Press Escape to cancel." : ""}`, "warning");
   }
 
   dispose(ctx: ExtensionContext): void {
     this.cancel(ctx);
+    if (this.sessions.get(ctx.sessionManager) === this.sender) this.sender = undefined;
     this.sessions.delete(ctx.sessionManager);
   }
 
@@ -227,10 +308,20 @@ export class OpenAIRequests {
     });
     this.pi.on("agent_end", async ({ messages }, ctx) => {
       const session = this.sessions.get(ctx.sessionManager);
-      if (!session?.route) return;
+      if (!session) return;
+      const last = messages.at(-1);
+      if (last?.role !== "assistant" || (last.stopReason !== "error" && last.stopReason !== "aborted")) {
+        session.retry = undefined;
+      } else if (
+        last.stopReason === "aborted" ||
+        isAccountLockError(last.errorMessage) ||
+        ABORTED_MESSAGE.test(last.errorMessage ?? "")
+      ) {
+        session.retry ??= { reason: "interrupted" };
+      }
+      if (!session.route) return;
       const { source, target } = session.route;
       session.route = undefined;
-      const last = messages.at(-1);
       if (
         ctx.model?.provider !== source ||
         ctx.model.id !== target.id ||
@@ -246,9 +337,14 @@ export class OpenAIRequests {
       const level = this.pi.getThinkingLevel();
       if (await this.pi.setModel(target)) this.pi.setThinkingLevel(level);
     });
-    this.pi.on("agent_settled", (_event, ctx) => {
+    this.pi.on("agent_settled", ({ aborted }, ctx) => {
       const session = this.sessions.get(ctx.sessionManager);
-      if (session) session.sweep = undefined;
+      if (!session) return;
+      session.sweep = undefined;
+      const retry = session.retry;
+      session.retry = undefined;
+      if (!retry || (aborted && retry.reason !== "activation-lock") || !this.current(ctx)) return;
+      this.schedule(ctx, session, retry);
     });
     this.pi.on("session_compact_failed", (event, ctx) => {
       const session = this.sessions.get(ctx.sessionManager);
@@ -273,6 +369,8 @@ export class OpenAIRequests {
           return;
         session.compactionFailed = false;
         if (result.status === "stopped") {
+          if (result.retry === "quota") session.retry = { reason: "quota", failedRevision: pending.revision };
+          if (result.retry === "locked") session.retry = { reason: "interrupted" };
           ctx.ui.notify(result.message, "warning");
           return;
         }
@@ -284,16 +382,7 @@ export class OpenAIRequests {
         // to a user message for inference. No fire-and-forget sendUserMessage race, no
         // agent_end/notification-only agent_settled actions, and no tool/prompt replay.
         return {
-          entries: [
-            ...event.entries,
-            {
-              type: "custom_message" as const,
-              customType: "accounts:quota-continue",
-              content: "continue",
-              display: true,
-              details: { failedRevision: pending.revision },
-            },
-          ],
+          entries: [...event.entries, { type: "custom_message" as const, ...quotaContinue(pending.revision) }],
           continue: true,
         };
       } catch {

@@ -10,6 +10,7 @@ import { isNativePoolModel } from "./quota-tracking.ts";
 import { notifyRevokedLogin, refreshStoredAccountCredential } from "./runtime-auth.ts";
 import { runtimeRequire } from "./runtime-dependencies.ts";
 import type { OpenAIPoolCandidate, OpenAIPoolProviderId } from "./shared-selection.ts";
+import { isAccountLockError } from "./storage.ts";
 
 const PROBE_INFERENCE_TIMEOUT_MS = 60_000;
 const PROBE_SYSTEM_PROMPT = "Reply to ping with exactly pong. Do not use tools.";
@@ -165,9 +166,9 @@ export async function probeAccount(
     Date.now(),
     signal,
     generation,
-  ).catch(() => {
+  ).catch((error) => {
     signal.throwIfAborted();
-    throw new QuotaRecoveryError("credential");
+    throw new QuotaRecoveryError(isAccountLockError(error) ? "locked" : "credential");
   });
   signal.throwIfAborted();
   if (credential === "removed") {

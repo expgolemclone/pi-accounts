@@ -221,7 +221,7 @@ export class FileAccountStorageBackend implements AccountStorageBackend {
           realpath: false,
         });
       } catch (error) {
-        if (!isNodeError(error) || error.code !== "ELOCKED") throw error;
+        if (!isLockHeldError(error)) throw error;
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) throw error;
         Atomics.wait(syncSleepState, 0, 0, Math.min(SYNC_LOCK_RETRY_INTERVAL_MS, remainingMs));
@@ -387,6 +387,17 @@ function abortableDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
     };
     signal.addEventListener("abort", abort, { once: true });
   });
+}
+
+export const LOCK_HELD_MESSAGE = "Lock file is already being held";
+
+// Pi's assistant error events retain the message but not the filesystem error code.
+export function isAccountLockError(error: unknown): boolean {
+  if (isLockHeldError(error) || (isNodeError(error) && error.code === "ECOMPROMISED")) return true;
+  const message = error instanceof Error ? error.message : error;
+  if (typeof message !== "string") return false;
+  const text = message.replace(/^Error: /, "");
+  return text === LOCK_HELD_MESSAGE || text === "Unable to update lock within the stale threshold";
 }
 
 function isLockHeldError(error: unknown): error is NodeJS.ErrnoException {

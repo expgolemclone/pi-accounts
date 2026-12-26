@@ -102,6 +102,7 @@ test("even the failed account gets a ping and no reset time is inferred", async 
     assert.deepEqual(attempted, fullPool);
     assert.equal((await h.selection.ensure()).revision, h.failed.revision);
     assert.match(result.message, /Usage limit confirmed: 3\/3/);
+    assert.equal(result.retry, "quota");
     assert.doesNotMatch(JSON.stringify(result), /eligible at|hours|retryAt/);
   }));
 
@@ -150,7 +151,15 @@ test("an unexpected probe failure cannot prevent a verified account from being s
     assert.equal((await h.selection.ensure()).account, "second");
   }));
 
-for (const reason of ["credential", "authentication", "provider", "reply", "transport", "inference_timeout"] as const) {
+for (const reason of [
+  "locked",
+  "credential",
+  "authentication",
+  "provider",
+  "reply",
+  "transport",
+  "inference_timeout",
+] as const) {
   const retryable = ["provider", "reply", "transport", "inference_timeout"].includes(reason);
   test(`a candidate's ${reason} failure does not prevent trying the remaining accounts`, async () =>
     fixture(async (h) => {
@@ -184,6 +193,7 @@ for (const reason of ["credential", "authentication", "provider", "reply", "tran
       const recovery = h.createRecovery();
       const stopped = await recovery.recover(h.failed, probe, signal);
       assert.equal(stopped.status, "stopped");
+      assert.equal(stopped.retry, reason === "locked" ? "locked" : undefined);
       const expected = retryable ? [...fullPool, "first", "second", "failed"] : fullPool;
       assert.deepEqual(attempted, expected);
       assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), stopped);
@@ -370,6 +380,7 @@ test("a rechecked alternative wins over the original login and reports only fina
     assert.equal(stopped.status, "stopped");
     assert.deepEqual(attempts, [...fullPool, "first", "failed", ...fullPool]);
     assert.match(stopped.message, /usage limit: 1/);
+    assert.equal(stopped.retry, undefined);
     assert.match(stopped.message, /authentication failed: 1/);
     assert.match(stopped.message, /verified but skipped: 1/);
   }));
@@ -440,7 +451,7 @@ test("concurrent continuations share a fresh full check for each real failure an
       attempted.push(candidate.account);
       return "pong" as const;
     };
-    const first = await h.createRecovery().recover(h.failed, probe, signal);
+    const first = await h.createRecovery().recover(h.failed, probe, signal, undefined, undefined, "restricted");
     assert.equal(first.status, "ready");
     if (first.status !== "ready") return;
     assert.equal(first.round, h.failed.revision);
@@ -467,6 +478,8 @@ test("concurrent continuations share a fresh full check for each real failure an
       .createRecovery()
       .recover(await h.selection.ensure(), probe, signal, undefined, second.round);
     assert.equal(stopped.status, "stopped");
+    // The initial plan restriction must survive both replacements.
+    assert.equal(stopped.retry, undefined);
     assert.deepEqual(attempted, [...fullPool, ...fullPool, ...fullPool]);
     assert.deepEqual(
       await h.createRecovery().recover(await h.selection.ensure(), probe, signal, undefined, second.round),

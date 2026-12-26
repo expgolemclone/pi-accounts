@@ -24,6 +24,7 @@ import { cloneOAuthCredential, parseCredentialRequest } from "./oauth-credential
 import { isRejectedGrant } from "./oauth-errors.ts";
 import type { StreamWrapper } from "./quota-tracking.ts";
 import { isOpenAIPoolProvider, removeStoredAccount } from "./shared-selection.ts";
+import { isAccountLockError } from "./storage.ts";
 
 export const RUNTIME_FAIL_CLOSED_API_KEY = "pi-accounts-auth-failed";
 const RUNTIME_HEADER_AUTH_SELECTOR = "pi-accounts-header-auth";
@@ -73,6 +74,7 @@ export type EnsureActiveProviderAuthResult = (
       accountName: string;
       message: string;
       code?: AccountActivationErrorCode;
+      locked?: true;
     }
 ) & { removedAccount?: string };
 
@@ -630,6 +632,7 @@ export class RuntimeAuthCoordinator {
       providerId: this.provider.id,
       accountName,
       message: `${credential ? redactCredentialError(error, credential) : redactTokenText(errorMessage(error))}${suffix}`,
+      ...(isAccountLockError(error) && { locked: true }),
       code,
     };
   }

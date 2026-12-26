@@ -552,10 +552,12 @@ test("Escape during verification cancels the probe but not subsequent manual com
   );
   await use(h, async ({ session, manager, selection }) => {
     await session.prompt("seed context");
+    fakeRetryClock();
     const run = session.prompt("cancel verification");
     await started;
     await session.abort();
     await run;
+    await vi.advanceTimersByTimeAsync(3_600_000);
     assert.equal(requests, 2);
     assert.equal((await selection.ensure()).account, "a");
     assert.match((await session.compact()).summary, /offline summary/);
@@ -641,6 +643,149 @@ test("a temporary provider error and a wrong reply recover without user input or
   });
 });
 
+// Advance only the scheduler, not OAuth expiry or real file-lock deadlines.
+function fakeRetryClock() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+}
+
+async function resumeAfter(session: Fixture["session"], delay: number) {
+  const settled = new Promise<void>((resolve) => {
+    const off = session.subscribe((event) => {
+      if (event.type !== "agent_settled") return;
+      off();
+      resolve();
+    });
+  });
+  await vi.advanceTimersByTimeAsync(delay);
+  await settled;
+}
+
+test("exhausted accounts resume once per hour until a fresh request succeeds", async () => {
+  const inputs: string[] = [];
+  let probes = 0;
+  const h = await fixture(
+    async (input, init) => {
+      inputs.push(await new Request(input, init).text());
+      if (inputs.length === 3) return completed("quota reset");
+      return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
+    },
+    async () => {
+      probes++;
+      return "quota";
+    },
+  );
+  await use(h, async ({ session, manager }) => {
+    fakeRetryClock();
+    await session.prompt("finish when quota returns");
+    for (let hour = 1; hour <= 2; hour++) {
+      assert.equal(session.isIdle, true);
+      await vi.advanceTimersByTimeAsync(3_599_999);
+      assert.equal(inputs.length, hour);
+      assert.equal(probes, hour * 2);
+      await resumeAfter(session, 1);
+      assert.match(inputs[hour], /"continue"/);
+    }
+    assert.equal(session.getLastAssistantText(), "quota reset");
+    await vi.advanceTimersByTimeAsync(7_200_000);
+    assert.equal(inputs.length, 3);
+    assert.equal(
+      manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "accounts:quota-continue")
+        .length,
+      2,
+    );
+  });
+});
+
+test("account lock aborts at activation retry in ten minutes, including another locked turn", async () => {
+  let calls = 0;
+  const h = await fixture(async () => {
+    calls++;
+    return completed("account unlocked");
+  }, undefined);
+  await use(h, async ({ store, session }) => {
+    const locked = Object.assign(new Error("busy"), { code: "ELOCKED" });
+    vi.spyOn(store, "readProviderAsync").mockRejectedValueOnce(locked).mockRejectedValueOnce(locked);
+    const send = vi.spyOn(session, "sendUserMessage");
+    fakeRetryClock();
+    await session.prompt("finish after activation");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await vi.advanceTimersByTimeAsync(599_999);
+      assert.equal(calls, 0);
+      assert.equal(send.mock.calls.length, attempt);
+      await resumeAfter(session, 1);
+      assert.equal(send.mock.calls[attempt][0], "continue");
+    }
+    assert.equal(session.getLastAssistantText(), "account unlocked");
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    assert.equal(calls, 1);
+    assert.equal(send.mock.calls.length, 2);
+  });
+});
+
+test.each(["lock", "provider abort", "abort error"])(
+  "%s resumes only the interrupted request after ten minutes",
+  async (failure) => {
+    const h = await fixture(async () => completed("resumed"), undefined);
+    await use(h, async ({ session }) => {
+      vi.spyOn(session.agent, "streamFunction").mockImplementationOnce(() => {
+        if (failure === "provider abort") {
+          session.agent.abort();
+          throw new Error("cancelled upstream");
+        }
+        throw new Error(failure === "lock" ? "Lock file is already being held" : "aborted");
+      });
+      const send = vi.spyOn(session, "sendUserMessage");
+      fakeRetryClock();
+      await session.prompt("interrupted");
+      await vi.advanceTimersByTimeAsync(599_999);
+      assert.equal(send.mock.calls.length, 0);
+      await resumeAfter(session, 1);
+      assert.equal(send.mock.calls[0][0], "continue");
+      assert.equal(session.getLastAssistantText(), "resumed");
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      assert.equal(send.mock.calls.length, 1);
+    });
+  },
+);
+
+test.each(["Escape", "shutdown"])(
+  "%s while waiting disarms the timer and releases the input listener",
+  async (action) => {
+    const h = await fixture(
+      async () => new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 }),
+      async () => "quota",
+    );
+    await use(h, async ({ session }) => {
+      const runner = session.extensionRunner;
+      let key: ((data: string) => unknown) | undefined;
+      const notify = vi.fn();
+      runner.setUIContext(
+        {
+          ...runner.getUIContext(),
+          notify,
+          onTerminalInput(handler) {
+            key = handler;
+            return () => {
+              key = undefined;
+            };
+          },
+        },
+        "tui",
+      );
+      const send = vi.spyOn(session, "sendCustomMessage");
+      fakeRetryClock();
+      await session.prompt("wait for quota");
+      assert.ok(key);
+      assert.match(notify.mock.calls.at(-1)?.[0], /Automatic continue at/);
+      if (action === "Escape") key("\x1b");
+      else await runner.emit({ type: "session_shutdown", reason: "quit" });
+      assert.equal(key, undefined);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      assert.equal(send.mock.calls.length, 0);
+    });
+  },
+);
+
 test("new input retries a stopped recovery immediately without reload or account switching", async () => {
   let probes = 0;
   let requests = 0;
@@ -658,12 +803,14 @@ test("new input retries a stopped recovery immediately without reload or account
     },
   );
   await use(h, async ({ session, selection, manager }) => {
+    fakeRetryClock();
     await session.prompt("first request");
     assert.equal(probes, 2);
     assert.equal(requests, 1);
     assert.equal((await selection.ensure()).account, "a");
     quota = false;
     await session.prompt("continue");
+    await vi.advanceTimersByTimeAsync(3_600_000);
     assert.equal(probes, 4);
     assert.equal(requests, 3);
     assert.equal((await selection.ensure()).account, "b");
@@ -860,7 +1007,7 @@ test("an account used earlier in the session remains eligible for a later quota 
   });
 });
 
-test("a successful probe followed by real quota consumes the last account; new input starts a fresh sweep", async () => {
+test("when every real request hits quota despite successful pings, an hourly continue starts a fresh sweep", async () => {
   let probes = 0;
   let requests = 0;
   const h = await fixture(
@@ -874,11 +1021,14 @@ test("a successful probe followed by real quota consumes the last account; new i
     },
   );
   await use(h, async ({ session, manager }) => {
+    fakeRetryClock();
     await session.prompt("first run");
     assert.equal(probes, 4);
     assert.equal(requests, 2);
     assert.equal(session.isIdle, true);
-    await session.prompt("explicit second run");
+    await vi.advanceTimersByTimeAsync(3_599_999);
+    assert.equal(requests, 2);
+    await resumeAfter(session, 1);
     assert.equal(probes, 8);
     assert.equal(requests, 4);
     assert.equal(session.isIdle, true);
@@ -886,7 +1036,7 @@ test("a successful probe followed by real quota consumes the last account; new i
       manager
         .getEntries()
         .filter((entry) => entry.type === "custom_message" && entry.customType === "accounts:quota-continue").length,
-      2,
+      3,
     );
   });
 });

@@ -59,7 +59,7 @@ import {
   removeStoredAccount,
   shouldPreconfigureOpenAIPool,
 } from "./shared-selection.ts";
-import type { AccountStorageBackend } from "./storage.ts";
+import { type AccountStorageBackend, isAccountLockError, LOCK_HELD_MESSAGE } from "./storage.ts";
 
 export {
   ACCOUNTS_FILE,
@@ -230,7 +230,8 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       provider.syncTask && provider.syncTask !== task ? provider.syncTask : staleResult(providerId);
     task = (async () => {
       const signal = ownerSignal ? AbortSignal.any([owner.signal, ownerSignal]) : owner.signal;
-      let selectionError = owner.environmentError ?? (owner.environmentAccount === undefined ? owner.error : undefined);
+      let selectionError: string | Error | undefined =
+        owner.environmentError ?? (owner.environmentAccount === undefined ? owner.error : undefined);
       let selectedAccount = owner.environmentAccount ?? owner.selections[providerId] ?? null;
       let sharedRevision: string | undefined;
       let poolPeerActive = false;
@@ -246,11 +247,11 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
           sharedRevision = shared.revision;
           selectionError = undefined;
         } catch (error) {
-          selectionError = errorMessage(error);
+          selectionError = error instanceof Error ? error : String(error);
         }
       }
       let result = selectionError
-        ? await coordinator.forceFailClosed(ctx, "unknown", new Error(selectionError))
+        ? await coordinator.forceFailClosed(ctx, "unknown", selectionError)
         : await coordinator.ensureActive(ctx, store, selectedAccount, Date.now(), signal, poolPeerActive);
       if (!current()) return replacement();
       let resync = false;
@@ -525,6 +526,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
           }
           const result = await syncProvider(targetProvider, ctx, owner, signal);
           if (!isOwnerCurrent(owner) || result.status === "error") {
+            if (result.status === "error" && result.locked) throw new Error(LOCK_HELD_MESSAGE);
             throw new Error("Shared OpenAI account activation failed.");
           }
           for (const poolProvider of openaiPoolProviders) {
@@ -671,6 +673,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
 
   pi.on("session_start", (_event, ctx) => {
     const owner = startSessionOwner(ctx);
+    openaiRequests?.bind(ctx);
     startBackgroundSync(ctx, owner);
   });
 
@@ -742,7 +745,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     // proceeds under the replacement and must not acquire an extra continue.
     openaiRequests?.cancel(ctx);
     const owner = await ensureSessionOwner(ctx);
-    for (const provider of owner.providers.values()) provider.abortTurn = false;
+    for (const provider of owner.providers.values()) provider.abortTurn = undefined;
     if (!isOwnerCurrent(owner)) return;
     const providerId = toProviderId(ctx.model?.provider);
     if (!providerId) return;
@@ -765,9 +768,9 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       const target = owner.providers.get(id);
       if (!currentProvider || !target) return;
       const result = target.result;
-      if (result?.status === "error") currentProvider.abortTurn = true;
+      if (result?.status === "error") currentProvider.abortTurn = result.locked ? "locked" : "blocked";
       if (result?.status === "active" && ctx.model && !target.coordinator.isModelAvailable(ctx.model.id)) {
-        currentProvider.abortTurn = true;
+        currentProvider.abortTurn = "blocked";
         ctx.ui.notify(
           hasEnvironmentSelection(owner)
             ? `${requireAdapter(adapters, id).displayName} model ${ctx.model.id} is not available to the account selected by PI_ACCOUNT.`
@@ -777,7 +780,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       }
     } catch (error) {
       const provider = owner.providers.get(providerId);
-      if (provider) provider.abortTurn = true;
+      if (provider) provider.abortTurn = isAccountLockError(error) ? "locked" : "blocked";
       throw error;
     }
   });
@@ -787,8 +790,9 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
     if (!owner || !isOwnerCurrent(owner)) return;
     const providerId = toProviderId(ctx.model?.provider);
     const provider = providerId ? owner.providers.get(providerId) : undefined;
+    if (isOpenAIPoolProvider(providerId)) openaiRequests?.beginTurn(ctx, provider?.abortTurn === "locked");
     if (!provider?.abortTurn) return;
-    provider.abortTurn = false;
+    provider.abortTurn = undefined;
     ctx.abort();
   });
 

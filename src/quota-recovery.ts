@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type AccountStore, credentialGeneration, parseAccountName, type StoredCredential } from "./account-store.ts";
+import type { RecoveryTrigger } from "./quota-errors.ts";
 import { PROBE_FAILURES, type QuotaFailureReason, QuotaRecoveryError } from "./quota-failure.ts";
 import {
   getPoolCredential,
@@ -16,17 +17,18 @@ import {
   type SharedSelection,
   samePoolCandidate,
 } from "./shared-selection.ts";
-import { type AccountStorageBackend, FileAccountStorageBackend } from "./storage.ts";
+import { type AccountStorageBackend, FileAccountStorageBackend, isAccountLockError } from "./storage.ts";
 
 export type RecoveryResult =
   | { status: "ready"; revision: string; round: string }
-  | { status: "stopped"; message: string };
+  | { status: "stopped"; message: string; retry?: "quota" | "locked" };
 type Round = {
   // Ownership spans the sweep; the selection revision fences each representative.
   owner: string;
   revision: string;
   // Bounds real requests only. Every quota failure probes the full, current pool.
   remaining: OpenAIPoolCandidate[];
+  quotaOnly?: boolean;
   startedAt: number;
   deadline: number;
   result?: RecoveryResult;
@@ -81,18 +83,35 @@ async function inspect(store: AccountStore, batch: Check[], probe: CandidateProb
   return readSharedSelection(latest);
 }
 
-function stopped(checks: Check[]): RecoveryResult {
+function stopped(checks: Check[], round: Round): RecoveryResult {
   const counts = new Map<ProbeOutcome, number>();
   for (const { outcome } of checks) counts.set(outcome, (counts.get(outcome) ?? 0) + 1);
   if (counts.get("quota") === checks.length) {
     return {
       status: "stopped",
-      message: `Automatic retry stopped. Usage limit confirmed: ${checks.length}/${checks.length}.`,
+      retry: "quota",
+      message: `Usage limit confirmed: ${checks.length}/${checks.length}.`,
     };
   }
+  // A small ping can succeed even when every real request has hit its usage limit.
+  // Never turn a plan restriction or an inconclusive check into an hourly retry.
+  if (
+    round.quotaOnly &&
+    counts.has("pong") &&
+    checks.every(({ outcome }) => outcome === "quota" || outcome === "pong")
+  ) {
+    return { status: "stopped", retry: "quota", message: "Usage limit reached on every attempted login." };
+  }
+  if (counts.has("locked")) return LOCKED;
   const summary = Array.from(counts, ([reason, count]) => `${OUTCOME_LABEL[reason]}: ${count}`).join(", ");
   return { status: "stopped", message: `Automatic retry stopped - ${summary || "no saved accounts"}.` };
 }
+
+const LOCKED: RecoveryResult = {
+  status: "stopped",
+  retry: "locked",
+  message: "OpenAI account recovery could not acquire the account lock.",
+};
 
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
@@ -128,6 +147,7 @@ function parse(raw: string | undefined): RecoveryData {
       !round.owner ||
       typeof round.revision !== "string" ||
       !round.revision ||
+      (round.quotaOnly !== undefined && typeof round.quotaOnly !== "boolean") ||
       !Array.isArray(round.remaining) ||
       !round.remaining.every(isValidCandidate) ||
       new Set(round.remaining.map(poolCandidateKey)).size !== round.remaining.length ||
@@ -139,7 +159,9 @@ function parse(raw: string | undefined): RecoveryData {
         (!round.result ||
           (round.result.status === "ready"
             ? typeof round.result.revision !== "string" || !round.result.revision || round.result.round !== id
-            : round.result.status !== "stopped" || typeof round.result.message !== "string")))
+            : round.result.status !== "stopped" ||
+              typeof round.result.message !== "string" ||
+              (round.result.retry !== undefined && round.result.retry !== "quota" && round.result.retry !== "locked"))))
     ) {
       throw new Error("Invalid accounts recovery.json.");
     }
@@ -173,6 +195,7 @@ export class QuotaRecovery {
     signal: AbortSignal,
     retryToken?: string,
     continuation?: string,
+    trigger: RecoveryTrigger = "quota",
   ): Promise<RecoveryResult> {
     signal.throwIfAborted();
     const owner = randomUUID();
@@ -226,6 +249,7 @@ export class QuotaRecovery {
         owner: advance ? existing.owner : owner,
         revision: failed.revision,
         remaining: advance ? existing.remaining : orderOpenAIPoolCandidates(accountsData, failed),
+        quotaOnly: trigger === "quota" && (!advance || existing.quotaOnly === true),
         startedAt,
         // Token refresh is serialized even though inference runs concurrently.
         deadline: startedAt + (this.timeoutMs ?? Math.max(ROUND_TIMEOUT_MS, pool.length * 100_000 + 10_000)),
@@ -241,13 +265,16 @@ export class QuotaRecovery {
     const operation = AbortSignal.any([signal, deadline]);
     try {
       result = await this.lead(id, round, pool, probe, operation);
-    } catch {
-      result = {
-        status: "stopped",
-        message: operation.aborted
-          ? "OpenAI account recovery cancelled or timed out. No automatic retry was scheduled."
-          : "OpenAI account recovery stopped. Check account authentication, storage and transport.",
-      };
+    } catch (error) {
+      result =
+        !operation.aborted && isAccountLockError(error)
+          ? LOCKED
+          : {
+              status: "stopped",
+              message: operation.aborted
+                ? "OpenAI account recovery cancelled or timed out. No automatic retry was scheduled."
+                : "OpenAI account recovery stopped. Check account authentication, storage and transport.",
+            };
     }
     // Publish cancellation too, so other processes stop waiting. Never use the cancelled
     // operation signal for the short cleanup transaction.
@@ -344,7 +371,7 @@ export class QuotaRecovery {
       await watch;
     }
     probeSignal.throwIfAborted();
-    if (!winner) return stopped(checks);
+    if (!winner) return stopped(checks, round);
     const { candidate, generation } = winner;
     // Serialize result publication with waiter expiry. No inference runs under this
     // lock; a timed-out/dead representative cannot publish after its round stopped.

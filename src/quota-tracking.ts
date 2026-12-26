@@ -12,6 +12,7 @@ import {
   captureQuotaEvidence,
   OPENAI_QUOTA_CODE,
   OPENAI_QUOTA_MESSAGE,
+  type RecoveryTrigger,
 } from "./quota-errors.ts";
 import {
   getPoolCredential,
@@ -19,6 +20,7 @@ import {
   type OpenAIPoolProviderId,
   type SharedSelection,
 } from "./shared-selection.ts";
+import { isAccountLockError } from "./storage.ts";
 
 export type StreamWrapper = (stream: ProviderStreams["streamSimple"]) => ProviderStreams["streamSimple"];
 
@@ -48,10 +50,12 @@ export class QuotaTracker {
       selection: SharedSelection,
       model: Model<Api>,
       signal: AbortSignal,
+      trigger: RecoveryTrigger,
       retryToken?: string,
       round?: string,
     ) => Promise<void>,
     private readonly succeeded: (ctx: ExtensionContext, round: string | undefined) => void,
+    private readonly locked: (ctx: ExtensionContext) => void,
   ) {}
 
   wrap(
@@ -88,15 +92,19 @@ export class QuotaTracker {
             await onProviderStreamEvent?.(event, targetModel);
           },
         });
-        const recover = async () => {
+        const recover = async (trigger: RecoveryTrigger) => {
           try {
             const data = await this.store.readAsync(signal);
             if (credentialGeneration(getPoolCredential(data, target)) === generation && isOperationCurrent()) {
-              await this.limited(ctx, selection, model, signal, retryToken, round);
+              await this.limited(ctx, selection, model, signal, trigger, retryToken, round);
             }
-          } catch {
+          } catch (error) {
             if (!signal.aborted) {
               try {
+                if (isAccountLockError(error) && isOperationCurrent() && !ctx.isIdle()) {
+                  this.locked(ctx);
+                  return;
+                }
                 ctx.ui.notify("OpenAI account recovery could not complete safely.", "error");
               } catch {
                 /* Stale UI. */
@@ -110,7 +118,7 @@ export class QuotaTracker {
             if (event.type === "done" && !signal.aborted && isOperationCurrent()) succeeded(ctx, round);
             if (event.type === "error" && event.error.stopReason === "error") {
               const cause = evidence.recoveryCause(event.error.errorMessage);
-              if (cause) await recover();
+              if (cause) await recover(cause);
               // Prevent Pi from retrying the exhausted account before its actionable
               // boundary. Unrelated provider errors retain normal retry behavior.
               if (cause && isRetryableAssistantError(event.error)) {

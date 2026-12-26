@@ -63,7 +63,8 @@ export function isOpenAIQuotaError(message: string | undefined): boolean {
   return isOpenAIQuotaEnvelope(parsed);
 }
 
-type RecoveryCause = "quota" | "restricted" | false;
+export type RecoveryTrigger = "quota" | "restricted";
+type RecoveryCause = RecoveryTrigger | false;
 
 /** Only call for a failed, attributed native OpenAI Codex OAuth request, never for conversation text. */
 export function codexRecoveryCause(message: string | undefined): RecoveryCause {

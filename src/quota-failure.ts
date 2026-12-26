@@ -10,6 +10,7 @@ export const PROBE_FAILURES = {
   restricted: "plan or workspace restrictions",
   reply: "unexpected reply",
   credential: "credential errors",
+  locked: "account lock errors",
 } as const;
 
 export type QuotaFailureReason = keyof typeof PROBE_FAILURES;
