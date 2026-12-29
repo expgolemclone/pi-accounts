@@ -14,12 +14,7 @@ import {
   OPENAI_QUOTA_MESSAGE,
   type RecoveryTrigger,
 } from "./quota-errors.ts";
-import {
-  getPoolCredential,
-  type OpenAIPoolCandidate,
-  type OpenAIPoolProviderId,
-  type SharedSelection,
-} from "./shared-selection.ts";
+import { getPoolCredential, type OpenAIPoolCandidate, type OpenAIPoolProviderId } from "./shared-selection.ts";
 import { isAccountLockError } from "./storage.ts";
 
 export type StreamWrapper = (stream: ProviderStreams["streamSimple"]) => ProviderStreams["streamSimple"];
@@ -45,15 +40,6 @@ export function isNativePoolModel(
 export class QuotaTracker {
   constructor(
     private readonly store: AccountStore,
-    private readonly limited: (
-      ctx: ExtensionContext,
-      selection: SharedSelection,
-      model: Model<Api>,
-      signal: AbortSignal,
-      trigger: RecoveryTrigger,
-      retryToken?: string,
-      round?: string,
-    ) => Promise<void>,
     private readonly locked: (ctx: ExtensionContext) => void,
   ) {}
 
@@ -62,11 +48,10 @@ export class QuotaTracker {
     target: OpenAIPoolCandidate,
     credential: StoredCredential,
     signal: AbortSignal,
-    selection: SharedSelection,
     isOperationCurrent: () => boolean,
     succeeded: () => Promise<void>,
-    retryToken?: string,
-    round?: string,
+    limited: (trigger: RecoveryTrigger, sentAt: number | undefined) => Promise<void>,
+    sent?: (at: number) => Promise<void>,
   ): StreamWrapper {
     const access = credential.access;
     const generation = credentialGeneration(credential);
@@ -82,12 +67,28 @@ export class QuotaTracker {
       }
       return lazyStream(model, async () => {
         signal.throwIfAborted();
-        const evidence = captureQuotaEvidence(options.fetch, target.provider);
+        let sentAt: number | undefined;
+        let publication: Promise<void> | undefined;
+        const dispatched = (at: number) => {
+          if (sentAt !== undefined) return;
+          sentAt = at;
+          // Publish while the request is in flight. A status write must never fail inference.
+          publication = sent?.(sentAt).catch(() => undefined);
+        };
+        const fetchRequest = options.fetch ?? globalThis.fetch;
+        const evidence = captureQuotaEvidence((...args) => {
+          const at = Date.now();
+          const response = fetchRequest(...args);
+          dispatched(at);
+          return response;
+        }, target.provider);
         const onProviderStreamEvent = options.onProviderStreamEvent;
         const source = stream(model, context, {
           ...options,
           fetch: evidence.fetch,
           onProviderStreamEvent: async (event, targetModel) => {
+            // Codex WebSockets bypass fetch. The first provider event confirms dispatch.
+            if (sentAt === undefined) dispatched(Date.now());
             evidence.observeStreamEvent(event);
             await onProviderStreamEvent?.(event, targetModel);
           },
@@ -96,7 +97,7 @@ export class QuotaTracker {
           try {
             const data = await this.store.readAsync(signal);
             if (credentialGeneration(getPoolCredential(data, target)) === generation && isOperationCurrent()) {
-              await this.limited(ctx, selection, model, signal, trigger, retryToken, round);
+              await limited(trigger, sentAt);
             }
           } catch (error) {
             if (!signal.aborted) {
@@ -113,6 +114,7 @@ export class QuotaTracker {
         };
         return (async function* () {
           for await (const event of source) {
+            if (publication && (event.type === "done" || event.type === "error")) await publication;
             if (event.type === "done" && !signal.aborted && isOperationCurrent()) await succeeded();
             if (event.type === "error" && event.error.stopReason === "error") {
               const cause = evidence.recoveryCause(event.error.errorMessage);

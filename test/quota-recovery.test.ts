@@ -123,7 +123,12 @@ test("one real request per interval, even across repeated limits and a missing r
       assert.equal(claims.filter((at) => at === undefined).length, 1);
       assert.ok(claims.every((at) => at === undefined || at === now + 1_200_000));
     };
+    const snapshot = () => backend.readSnapshot((raw) => JSON.parse(raw ?? "{}").quota);
     await elect(wait.at);
+    assert.equal(snapshot().sentAt, undefined);
+    await recovery().recordSent(wait.id, wait.at + 250, signal);
+    await recovery().recordSent(wait.id, wait.at, signal);
+    assert.equal(snapshot().sentAt, wait.at + 250);
     const started = deferred<void>();
     const release = deferred<"quota">();
     const abandoned = recovery().recover(
@@ -137,6 +142,7 @@ test("one real request per interval, even across repeated limits and a missing r
     );
     await started.promise;
     await elect(wait.at + 1_200_000);
+    assert.equal(snapshot().sentAt, wait.at + 250);
     release.resolve("quota");
     assert.equal((await abandoned).status, "stopped");
 
@@ -154,6 +160,8 @@ test("one real request per interval, even across repeated limits and a missing r
     const again = await recovery().recover(selected, async () => "quota", signal);
     assert.ok(again.status === "stopped" && again.wait);
     assert.notEqual(again.wait.id, wait.id);
+    await recovery().recordSent(wait.id, Date.now(), signal);
+    assert.equal(snapshot().sentAt, undefined);
     await recovery().resume(wait.id, selected.revision, signal);
     assert.equal((await recovery().requestState(selected)).waitId, again.wait.id);
   }));

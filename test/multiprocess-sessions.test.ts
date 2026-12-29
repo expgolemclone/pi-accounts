@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
 import { AccountStore } from "../src/account-store.js";
 import { FileAccountStorageBackend } from "../src/storage.js";
 
@@ -57,11 +57,13 @@ async function fixture() {
       result.resolve({ kind: "failed", keys: [], continuations: 0, text: "" });
     });
     let requests = 0;
+    let quota: string | undefined;
     child.on("message", (value: unknown) => {
-      const message = value as Result & { key?: string };
+      const message = value as Result & { key?: string; status?: string };
       if (message.kind === "boot") child.send(directory);
       else if (message.kind === "ready") ready.resolve();
       else if (message.kind === "waiting") waiting.resolve();
+      else if (message.kind === "quota") quota = message.status;
       else if (message.kind === "request" && message.key === "a") {
         request.resolve();
         if (++requests === 2) retried.resolve();
@@ -75,6 +77,8 @@ async function fixture() {
       request: request.promise,
       waiting: waiting.promise,
       retried: retried.promise,
+      quota: () => quota,
+      requests: () => requests,
       result: result.promise,
       check: () => {
         if (failure) throw failure;
@@ -142,17 +146,33 @@ test("independent Pi sessions share one transient recheck; late failures resume 
 
 test.each(["manual", "takeover"])("%s success wakes every waiting process exactly once", async (mode) => {
   const actors = [...h.actors];
+  const idle = mode === "takeover" ? actors.pop() : undefined;
   for (const actor of actors) actor.child.send("wait");
   await Promise.all(actors.map((actor) => actor.request));
   for (const actor of actors) actor.child.send("release");
   await Promise.all(actors.map((actor) => actor.waiting));
   assert.equal(h.probes(), 2);
 
-  if (mode === "takeover") {
+  if (idle) {
     const leader = actors.shift();
     assert.ok(leader);
+    const synced = (previous?: string[]) =>
+      vi.waitFor(
+        () => {
+          const status = idle.quota();
+          const times = status?.match(/\d\d:\d\d:\d\d/g);
+          assert.ok(times && times.length === 2);
+          assert.ok(times.every((time, i) => time !== previous?.[i]));
+          assert.ok(h.actors.every((actor) => actor.quota() === status));
+          return times;
+        },
+        { timeout: 1_800 },
+      );
+    const initial = await synced();
     leader.child.send("hold");
     await leader.retried;
+    // The representative has sent the request but hasn't received any response.
+    await synced(initial);
     leader.child.kill();
     await leader.closed;
   }
@@ -164,6 +184,10 @@ test.each(["manual", "takeover"])("%s success wakes every waiting process exactl
     assert.deepEqual(result.keys, ["a", "a"]);
     assert.equal(result.continuations, mode === "manual" && i === 0 ? 0 : 1);
     assert.equal(result.text, "quota reset");
+  }
+  if (idle) {
+    await vi.waitFor(() => assert.equal(idle.quota(), undefined), { timeout: 1_800 });
+    assert.equal(idle.requests(), 0);
   }
   assert.equal(h.probes(), 2);
 });

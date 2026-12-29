@@ -74,14 +74,9 @@ export class OpenAIRequests {
     // Pi's source loader can expose a partially initialized probe module.
     private readonly probe: typeof probeAccount = probeAccount,
   ) {
-    this.tracker = new QuotaTracker(
-      store,
-      (ctx, selection, model, signal, trigger, retryToken, round) =>
-        this.recover(ctx, selection, model, signal, trigger, retryToken, round),
-      (ctx) => {
-        this.session(ctx).retry = { reason: "interrupted" };
-      },
-    );
+    this.tracker = new QuotaTracker(store, (ctx) => {
+      this.session(ctx).retry = { reason: "interrupted" };
+    });
   }
 
   private async recover(
@@ -90,6 +85,7 @@ export class OpenAIRequests {
     model: Model<Api>,
     signal: AbortSignal,
     trigger: RecoveryTrigger,
+    sentAt: number | undefined,
     retryToken?: string,
     round?: string,
   ): Promise<void> {
@@ -116,6 +112,7 @@ export class OpenAIRequests {
         retryToken,
         round,
         trigger,
+        sentAt,
       )
       .then((outcome) => {
         pending.outcome = outcome;
@@ -222,7 +219,11 @@ export class OpenAIRequests {
     };
     session.cancelTimer = cancel;
     arm(at);
-    if (wait) unwatch = this.recovery.watchResume(wait.id, () => attempt("resumed"));
+    if (wait) {
+      unwatch = this.recovery.watchQuota((quota) => {
+        if (quota?.id !== wait.id) void attempt("resumed");
+      });
+    }
     if (ctx.mode === "tui") {
       unsubscribe = ctx.ui.onTerminalInput((data) => {
         if (!matchesKey(data, Key.escape)) return;
@@ -231,10 +232,8 @@ export class OpenAIRequests {
       });
     }
     const action = wait ? "Quota check" : "Automatic continue";
-    ctx.ui.notify(
-      `${action} at ${new Date(at).toLocaleTimeString()}.${unsubscribe ? " Press Escape to cancel." : ""}`,
-      "warning",
-    );
+    const when = wait && ctx.mode === "tui" ? "scheduled" : `at ${new Date(at).toLocaleTimeString()}`;
+    ctx.ui.notify(`${action} ${when}.${unsubscribe ? " Press Escape to cancel." : ""}`, "warning");
   }
 
   dispose(ctx: ExtensionContext): void {
@@ -305,7 +304,6 @@ export class OpenAIRequests {
             { provider: ready.targetProvider, account },
             credential,
             signal,
-            ready.selection,
             () => this.current(ctx) && session.inputRevision === inputRevision,
             async () => {
               if (session.sweep === round) session.sweep = undefined;
@@ -317,8 +315,18 @@ export class OpenAIRequests {
                 // Never turn a successful response into a failure. Waiters retain their timer.
               }
             },
-            round === undefined ? retryToken : undefined,
-            round,
+            (trigger, sentAt) =>
+              this.recover(
+                ctx,
+                ready.selection,
+                ready.targetModel,
+                signal,
+                trigger,
+                conversation ? sentAt : undefined,
+                round === undefined ? retryToken : undefined,
+                round,
+              ),
+            conversation && waitId ? (at) => this.recovery.recordSent(waitId, at, signal) : undefined,
           );
           return tracked(dispatch)(ready.targetModel, context, next);
         }

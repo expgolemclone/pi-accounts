@@ -200,6 +200,21 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       environment.error,
     );
     sessionOwners.set(ctx.sessionManager, owner);
+    if (openaiRequests && ctx.mode === "tui") {
+      // Observe the shared schedule even in idle shells, without arming a local retry.
+      const time = (at?: number) => (at === undefined ? "--:--:--" : new Date(at).toTimeString().slice(0, 8));
+      let displayed: string | undefined;
+      const stop = recovery.watchQuota((wait) => {
+        const status = wait && `Quota | 前回送信 ${time(wait.sentAt)} | 次回確認 ${time(wait.at)}`;
+        if (status === displayed) return;
+        setStatus(ctx, status, "accounts-quota");
+        displayed = status;
+      });
+      owner.signal.addEventListener("abort", () => {
+        stop();
+        if (displayed) setStatus(ctx, undefined, "accounts-quota");
+      });
+    }
     if (owner.environmentError) ctx.ui.notify(owner.environmentError, "error");
     owner.ready = initializeOwner(owner, ctx);
     return owner;
@@ -1290,9 +1305,9 @@ function readEnvironmentAccount(): { account?: string; error?: string } {
   };
 }
 
-function setStatus(ctx: ExtensionContext, value: string | undefined): void {
+function setStatus(ctx: ExtensionContext, value: string | undefined, key = ACCOUNTS_STATUS_KEY): void {
   try {
-    ctx.ui.setStatus(ACCOUNTS_STATUS_KEY, value);
+    ctx.ui.setStatus(key, value);
   } catch (error) {
     if (!isStaleContextError(error)) throw error;
   }

@@ -20,7 +20,7 @@ import {
 import { type AccountStorageBackend, FileAccountStorageBackend, isAccountLockError } from "./storage.ts";
 
 export const QUOTA_RETRY_MS = 20 * 60_000;
-export type QuotaWait = { id: string; at: number };
+export type QuotaWait = { id: string; at: number; sentAt?: number };
 
 export type RecoveryResult =
   | { status: "ready"; revision: string; round: string }
@@ -139,7 +139,12 @@ function isValidCandidate(value: unknown): value is OpenAIPoolCandidate {
 function validWait(value: QuotaWait | undefined): boolean {
   return (
     value === undefined ||
-    (!!value && typeof value.id === "string" && !!value.id && Number.isSafeInteger(value.at) && value.at >= 0)
+    (!!value &&
+      typeof value.id === "string" &&
+      !!value.id &&
+      Number.isSafeInteger(value.at) &&
+      value.at >= 0 &&
+      (value.sentAt === undefined || (Number.isSafeInteger(value.sentAt) && value.sentAt >= 0)))
   );
 }
 
@@ -221,21 +226,40 @@ export class QuotaRecovery {
     }, signal);
   }
 
-  watchResume(waitId: string, resume: () => void): (() => void) | undefined {
+  async recordSent(waitId: string, sentAt: number, signal: AbortSignal): Promise<void> {
+    await this.backend.withLockAsync(async (raw) => {
+      const data = parse(raw);
+      if (data.quota?.id !== waitId || (data.quota.sentAt ?? -1) >= sentAt) return { result: undefined };
+      data.quota.sentAt = sentAt;
+      return { result: undefined, next: `${JSON.stringify(data, null, 2)}\n` };
+    }, signal);
+  }
+
+  watchQuota(update: (quota: QuotaWait | undefined) => void): () => void {
+    let active = true;
+    let stop: (() => void) | undefined;
     const check = () => {
+      if (!active) return;
       try {
-        if (this.backend.readSnapshot?.((raw) => raw !== undefined && parse(raw).quota?.id !== waitId)) resume();
+        this.backend.readSnapshot?.((raw) => {
+          // A missing file isn't evidence that a real request succeeded.
+          if (raw !== undefined) update(parse(raw).quota);
+        });
       } catch {
         // A missed change or transient read error is also checked at the next deadline.
       }
     };
+    try {
+      stop = this.backend.watch?.(check);
+    } catch {
+      // Still read the initial snapshot if watching is unavailable.
+    }
     // Subscribe before the first read so a success during agent_settled isn't lost.
     queueMicrotask(check);
-    try {
-      return this.backend.watch?.(check);
-    } catch {
-      return undefined;
-    }
+    return () => {
+      active = false;
+      stop?.();
+    };
   }
 
   /** Reserve just one attempt per interval. No owner has to survive until the next one. */
@@ -250,7 +274,8 @@ export class QuotaRecovery {
       for (const [id, round] of Object.entries(data.rounds)) {
         if (!round.result && round.deadline <= now) delete data.rounds[id];
       }
-      data.quota = { id: wait.id, at: now + QUOTA_RETRY_MS };
+      // The winner can exit before dispatch. Reserving the next slot is not a send.
+      data.quota = { ...(data.quota ?? wait), at: now + QUOTA_RETRY_MS };
       return { result: undefined, next: `${JSON.stringify(data, null, 2)}\n` };
     }, signal);
   }
@@ -262,6 +287,7 @@ export class QuotaRecovery {
     retryToken?: string,
     continuation?: string,
     trigger: RecoveryTrigger = "quota",
+    sentAt?: number,
   ): Promise<RecoveryResult> {
     signal.throwIfAborted();
     const owner = randomUUID();
@@ -345,10 +371,10 @@ export class QuotaRecovery {
     }
     // Publish cancellation too, so other processes stop waiting. Never use the cancelled
     // operation signal for the short cleanup transaction.
-    return result.status === "ready" ? this.wait(id, round, signal) : this.finish(id, round, result);
+    return result.status === "ready" ? this.wait(id, round, signal) : this.finish(id, round, result, sentAt);
   }
 
-  private async finish(id: string, round: Round, result: RecoveryResult): Promise<RecoveryResult> {
+  private async finish(id: string, round: Round, result: RecoveryResult, sentAt?: number): Promise<RecoveryResult> {
     return this.backend.withLockAsync(async (raw) => {
       const data = parse(raw);
       const current = data.rounds[id];
@@ -357,7 +383,7 @@ export class QuotaRecovery {
       if (current.result) return { result: current.result };
       if (result.status === "stopped" && result.retry === "quota") {
         const now = Date.now();
-        data.quota ??= { id: randomUUID(), at: now + QUOTA_RETRY_MS };
+        data.quota ??= { id: randomUUID(), at: now + QUOTA_RETRY_MS, ...(sentAt !== undefined && { sentAt }) };
         if (data.quota.at <= now) data.quota.at = now + QUOTA_RETRY_MS;
         result = { ...result, wait: data.quota };
       }

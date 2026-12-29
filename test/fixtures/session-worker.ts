@@ -127,6 +127,13 @@ process.once("message", async (directory: string) => {
       noTools: "all",
     }));
     await session.bindExtensions({
+      mode: "tui",
+      uiContext: {
+        ...session.extensionRunner.getUIContext(),
+        setStatus(key, status) {
+          if (key === "accounts-quota") send({ kind: "quota", status });
+        },
+      },
       onError: () => {
         throw new Error("Extension failed");
       },

@@ -681,8 +681,12 @@ test("exhausted accounts resume every 20 minutes until a fresh request succeeds"
   );
   await use(h, async ({ session, manager }) => {
     fakeRetryClock();
+    const start = Date.now();
     await session.prompt("finish when quota returns");
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const quota = h.recoveryBackend.readSnapshot((raw) => JSON.parse(raw ?? "{}").quota);
+      assert.equal(quota.sentAt, start + (attempt - 1) * 1_200_000);
+      assert.equal(quota.at, start + attempt * 1_200_000);
       assert.equal(session.isIdle, true);
       await vi.advanceTimersByTimeAsync(1_199_999);
       assert.equal(inputs.length, attempt);
@@ -850,7 +854,7 @@ test.each(["Escape", "shutdown"])(
       fakeRetryClock();
       await session.prompt("wait for quota");
       assert.ok(key);
-      assert.match(notify.mock.calls.at(-1)?.[0], /Quota check at/);
+      assert.match(notify.mock.calls.at(-1)?.[0], /Quota check scheduled.*Escape/);
       if (action === "Escape") key("\x1b");
       else await runner.emit({ type: "session_shutdown", reason: "quit" });
       assert.equal(key, undefined);
