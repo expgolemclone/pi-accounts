@@ -205,7 +205,7 @@ export default function accountsExtension(pi: ExtensionAPI, dependencies: Accoun
       const time = (at?: number) => (at === undefined ? "--:--:--" : new Date(at).toTimeString().slice(0, 8));
       let displayed: string | undefined;
       const stop = recovery.watchQuota((wait) => {
-        const status = wait && `Quota | 前回送信 ${time(wait.sentAt)} | 次回確認 ${time(wait.at)}`;
+        const status = wait && `Quota | Last sent ${time(wait.sentAt)} | Next check ${time(wait.at)}`;
         if (status === displayed) return;
         setStatus(ctx, status, "accounts-quota");
         displayed = status;
