@@ -101,11 +101,10 @@ export class QuotaTracker {
           } catch (error) {
             if (!signal.aborted) {
               try {
-                if (isAccountLockError(error) && isOperationCurrent() && !ctx.isIdle()) {
-                  this.locked(ctx);
-                  return;
+                if (isOperationCurrent() && !ctx.isIdle()) this.locked(ctx);
+                if (!isAccountLockError(error)) {
+                  ctx.ui.notify("OpenAI account recovery could not complete safely.", "error");
                 }
-                ctx.ui.notify("OpenAI account recovery could not complete safely.", "error");
               } catch {
                 /* Stale UI. */
               }

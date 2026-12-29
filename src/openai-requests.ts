@@ -398,9 +398,8 @@ export class OpenAIRequests {
           return;
         session.compactionFailed = false;
         if (result.status === "stopped") {
-          if (result.retry === "quota")
-            session.retry = { reason: "quota", failedRevision: pending.revision, wait: result.wait };
           if (result.retry === "locked") session.retry = { reason: "interrupted" };
+          else session.retry = { reason: "quota", failedRevision: pending.revision, wait: result.wait };
           ctx.ui.notify(result.message, "warning");
           return;
         }

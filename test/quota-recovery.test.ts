@@ -245,7 +245,7 @@ for (const reason of [
       const recovery = h.createRecovery();
       const stopped = await recovery.recover(h.failed, probe, signal);
       assert.equal(stopped.status, "stopped");
-      assert.equal(stopped.retry, reason === "locked" ? "locked" : undefined);
+      assert.equal(stopped.retry, reason === "locked" ? "locked" : "quota");
       const expected = retryable ? [...fullPool, "first", "second", "failed"] : fullPool;
       assert.deepEqual(attempted, expected);
       assert.deepEqual(await h.createRecovery().recover(h.failed, probe, signal), stopped);
@@ -286,6 +286,9 @@ test("permanent probe failures are counted once and shared with late waiters", a
     const signal = new AbortController().signal;
     const result = await h.createRecovery().recover(h.failed, probe, signal);
     assert.equal(result.status, "stopped");
+    assert.equal(result.retry, "quota");
+    assert.ok(result.wait);
+    assert.match(result.message, /Automatic retry scheduled - /);
     assert.match(result.message, /probe modules unavailable in Pi: 1/);
     assert.match(result.message, /plan or workspace restrictions: 1/);
     assert.match(result.message, /request rejected: 1/);
@@ -432,7 +435,7 @@ test("a rechecked alternative wins over the original login and reports only fina
     assert.equal(stopped.status, "stopped");
     assert.deepEqual(attempts, [...fullPool, "first", "failed", ...fullPool]);
     assert.match(stopped.message, /usage limit: 1/);
-    assert.equal(stopped.retry, undefined);
+    assert.equal(stopped.retry, "quota");
     assert.match(stopped.message, /authentication failed: 1/);
     assert.match(stopped.message, /verified but skipped: 1/);
   }));
@@ -530,8 +533,8 @@ test("concurrent continuations share a fresh full check for each real failure an
       .createRecovery()
       .recover(await h.selection.ensure(), probe, signal, undefined, second.round);
     assert.equal(stopped.status, "stopped");
-    // The initial plan restriction must survive both replacements.
-    assert.equal(stopped.retry, undefined);
+    // Plan restrictions still schedule a retry rather than stranding waiting sessions.
+    assert.equal(stopped.retry, "quota");
     assert.deepEqual(attempted, [...fullPool, ...fullPool, ...fullPool]);
     assert.deepEqual(
       await h.createRecovery().recover(await h.selection.ensure(), probe, signal, undefined, second.round),

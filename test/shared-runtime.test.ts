@@ -17,6 +17,7 @@ import { AccountStore } from "../src/account-store.js";
 import accountsExtension, { type AccountsDependencies } from "../src/accounts.js";
 import type { AccountProviderAdapter } from "../src/oauth.js";
 import { OPENAI_QUOTA_MESSAGE } from "../src/quota-errors.js";
+import { QuotaRecoveryError } from "../src/quota-failure.js";
 import { probeAccount } from "../src/quota-probe.js";
 import { QuotaRecovery } from "../src/quota-recovery.js";
 import { OpenAISelection } from "../src/shared-selection.js";
@@ -698,6 +699,35 @@ test("exhausted accounts resume every 20 minutes until a fresh request succeeds"
         .length,
       2,
     );
+  });
+});
+
+test("mixed usage limit and rejected probe still schedules a 20-minute retry", async () => {
+  const inputs: string[] = [];
+  let probes = 0;
+  const h = await fixture(
+    async (input, init) => {
+      inputs.push(await new Request(input, init).text());
+      if (inputs.length === 2) return completed("recovered after rejected");
+      return new Response(JSON.stringify({ error: { message: OPENAI_QUOTA_MESSAGE } }), { status: 429 });
+    },
+    async (_store, _adapter, _ctx, _model, candidate) => {
+      probes++;
+      if (inputs.length === 1 && candidate.account === "b") throw new QuotaRecoveryError("rejected");
+      return "quota";
+    },
+  );
+  await use(h, async ({ session }) => {
+    fakeRetryClock();
+    await session.prompt("finish despite rejected probe");
+    assert.equal(session.isIdle, true);
+    assert.equal(probes, 2);
+    await vi.advanceTimersByTimeAsync(1_199_999);
+    assert.equal(inputs.length, 1);
+    await resumeAfter(session, 1);
+    assert.equal(inputs.length, 2);
+    assert.match(inputs[1] ?? "", /"continue"/);
+    assert.equal(session.getLastAssistantText(), "recovered after rejected");
   });
 });
 

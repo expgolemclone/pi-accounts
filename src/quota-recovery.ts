@@ -97,7 +97,6 @@ function stopped(checks: Check[], round: Round): RecoveryResult {
     };
   }
   // A small ping can succeed even when every real request has hit its usage limit.
-  // Never turn a plan restriction or an inconclusive check into a scheduled retry.
   if (
     round.quotaOnly &&
     counts.has("pong") &&
@@ -107,7 +106,11 @@ function stopped(checks: Check[], round: Round): RecoveryResult {
   }
   if (counts.has("locked")) return LOCKED;
   const summary = Array.from(counts, ([reason, count]) => `${OUTCOME_LABEL[reason]}: ${count}`).join(", ");
-  return { status: "stopped", message: `Automatic retry stopped - ${summary || "no saved accounts"}.` };
+  return {
+    status: "stopped",
+    retry: "quota",
+    message: `Automatic retry scheduled - ${summary || "no saved accounts"}.`,
+  };
 }
 
 const LOCKED: RecoveryResult = {
@@ -118,7 +121,8 @@ const LOCKED: RecoveryResult = {
 
 const SUPERSEDED_ROUND: RecoveryResult = {
   status: "stopped",
-  message: "A newer OpenAI recovery round superseded this failure. No automatic retry was scheduled.",
+  retry: "quota",
+  message: "A newer OpenAI recovery round superseded this failure. Automatic retry scheduled.",
 };
 
 function isValidCandidate(value: unknown): value is OpenAIPoolCandidate {
@@ -333,9 +337,10 @@ export class QuotaRecovery {
           ? LOCKED
           : {
               status: "stopped",
+              retry: "quota",
               message: operation.aborted
-                ? "OpenAI account recovery cancelled or timed out. No automatic retry was scheduled."
-                : "OpenAI account recovery stopped. Check account authentication, storage and transport.",
+                ? "OpenAI account recovery cancelled or timed out. Automatic retry scheduled."
+                : "OpenAI account recovery failed. Automatic retry scheduled. Check account authentication, storage and transport.",
             };
     }
     // Publish cancellation too, so other processes stop waiting. Never use the cancelled
@@ -370,7 +375,8 @@ export class QuotaRecovery {
       if (Date.now() >= current.deadline)
         return this.finish(id, current, {
           status: "stopped",
-          message: "OpenAI recovery representative did not finish before its deadline. No new probe was started.",
+          retry: "quota",
+          message: "OpenAI recovery representative did not finish before its deadline. Automatic retry scheduled.",
         });
       await delay(Math.min(100, Math.max(1, current.deadline - Date.now())), undefined, { signal });
     }
@@ -461,7 +467,8 @@ export class QuotaRecovery {
         ? { status: "ready", revision: published.revision, round: id }
         : {
             status: "stopped",
-            message: "A newer OpenAI selection or credential superseded the verified probe.",
+            retry: "quota",
+            message: "A newer OpenAI selection or credential superseded the verified probe. Automatic retry scheduled.",
           };
       current.remaining = current.remaining.filter((entry) => !samePoolCandidate(entry, candidate));
       current.result = result;
