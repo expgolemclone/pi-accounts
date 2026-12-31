@@ -506,6 +506,23 @@ test("a verified replacement revision can initiate a later recovery round", asyn
     assert.equal(probes, 2 * fullPool.length);
   }));
 
+test("a successful ping never reauthorizes a restricted original login", async () =>
+  fixture(async (h) => {
+    const result = await h
+      .createRecovery()
+      .recover(
+        h.failed,
+        async (candidate) => (candidate.account === h.failed.account ? "pong" : "quota"),
+        new AbortController().signal,
+        undefined,
+        undefined,
+        "restricted",
+      );
+    assert.equal(result.status, "stopped");
+    assert.equal(result.retry, "quota");
+    assert.equal((await h.selection.ensure()).revision, h.failed.revision);
+  }));
+
 test("concurrent continuations share a fresh full check for each real failure and never loop", async () =>
   fixture(async (h) => {
     const attempted: string[] = [];

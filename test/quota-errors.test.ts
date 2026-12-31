@@ -104,6 +104,7 @@ test.each([
   ["conflicting code", response({ error: { code: "invalid_api_key", message } }), false],
   ["auth", response({ error: { message } }, 401), false],
   ["policy", response({ error: { message } }, 403), false],
+  ["access denied", response({ detail: { error_code: "access_denied" } }, 403), true],
   ["server", response({ error: { message } }, 503), false],
   ["quoted diagnostic", response({ error: { message: `Diagnostic: ${message}` } }), false],
 ] as const)("classifies the real native adapter result: %s", async (_name, respond, expected) => {
@@ -133,6 +134,33 @@ test.each([
     result.errorMessage ?? "Missing native error",
   );
 });
+
+test.each(["openai", "openai-codex"] as const)(
+  "requires matching HTTP 403 and access_denied on %s",
+  async (provider) => {
+    const detail = { error_code: "access_denied" };
+    const message = 'Error: OpenAI API error (403): 403 {"detail":{"error_code":"access_denied"}}';
+    const fallback = captureQuotaEvidence(undefined, provider);
+    assert.equal(fallback.recoveryCause(message), "restricted");
+    assert.equal(fallback.recoveryCause(`Diagnostic: ${message}`), false);
+    assert.equal(fallback.recoveryCause(JSON.stringify({ detail })), false);
+    for (const [status, body, expected] of [
+      [403, { detail }, "restricted"],
+      [401, { detail }, false],
+      [403, { detail, error: { code: "invalid_api_key" } }, false],
+      [403, { detail: { ...detail, status: 401 } }, false],
+      [403, { detail: "access_denied" }, false],
+      [403, { detail: { error_code: "forbidden" } }, false],
+      [403, "access_denied", false],
+    ] as const) {
+      const evidence = captureQuotaEvidence(async () => response(body, status)(), provider);
+      const result = await evidence.fetch(model.baseUrl);
+      assert.equal(evidence.recoveryCause(message), expected);
+      assert.equal(result.headers.get("x-should-retry"), expected ? "false" : null);
+      assert.equal(await result.text(), typeof body === "string" ? body : JSON.stringify(body));
+    }
+  },
+);
 
 test.each([true, false])("transport suppresses only exact quota retries, limited=%s", async (limited) => {
   const moduleId = "@earendil-works/pi-ai/api/openai-responses";

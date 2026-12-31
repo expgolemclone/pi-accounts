@@ -453,9 +453,9 @@ export class QuotaRecovery {
       winner = remaining.find((check) => check.outcome === "pong");
       if (!winner) {
         const retry = remaining.filter((check) => TRANSIENT.has(check.outcome));
-        // Only the original failure can retry its own login. Publishing a fresh
-        // revision consumes this chance even when the same login is selected.
-        if (id === round.revision && shared.account !== null) {
+        // A small ping does not overturn a restriction on the actual request.
+        // Only a first quota failure can retry its own login once.
+        if (round.quotaOnly && id === round.revision && shared.account !== null) {
           const original = byKey.get(poolCandidateKey(shared));
           if (original && (original.outcome === "pong" || TRANSIENT.has(original.outcome))) retry.push(original);
         }

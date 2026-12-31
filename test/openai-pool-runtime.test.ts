@@ -377,6 +377,36 @@ test("default selection dispatches an openai-codex model to built-in openai logi
   }
 });
 
+test.each([false, true])(
+  "403 access_denied rotates once per login even when all pings succeed, allDenied=%s",
+  async (allDenied) => {
+    const h = await fixture({ provider: "openai", account: "a" }, "openai", new Set(), {
+      includeSecond: true,
+      errorResponse: (provider) =>
+        provider === "openai" || allDenied
+          ? Response.json({ detail: { error_code: "access_denied" } }, { status: 403 })
+          : undefined,
+    });
+    try {
+      await h.session.prompt("resume after denial");
+      assert.deepEqual(
+        h.requests.map((r) => r.account),
+        ["a", "b", "z"],
+      );
+      assert.equal(
+        h.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "accounts:quota-continue")
+          .length,
+        2,
+      );
+      if (!allDenied) assert.equal(h.session.getLastAssistantText(), "pool-ok");
+      assert.equal((await h.selection.ensure()).account, "z");
+      assert.deepEqual(h.errors, []);
+    } finally {
+      await h.cleanup();
+    }
+  },
+);
+
 test("deactivated_workspace on Codex triggers automatic pool recovery", async () => {
   const h = await fixture({ provider: "openai-codex", account: "z" }, "openai-codex", new Set(), {
     errorResponse: (provider) =>

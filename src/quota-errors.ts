@@ -49,10 +49,9 @@ export function isOpenAIQuotaError(message: string | undefined): boolean {
     if (text === `${prefix}unknown: ${OPENAI_QUOTA_MESSAGE}`) return true;
     if (text === `${prefix}undefined: ${OPENAI_QUOTA_MESSAGE}`) return true;
   }
-  const http = /^(?:OpenAI API error \((\d{3})\): |(\d{3}) )(.+)$/u.exec(text);
-  if (!http || (http[1] ?? http[2]) !== "429") return false;
-  let body = http[3] ?? "";
-  if (body.startsWith("429 ")) body = body.slice(4);
+  const http = httpFailure(text);
+  if (http?.status !== 429) return false;
+  const { body } = http;
   if (body === OPENAI_QUOTA_MESSAGE) return true;
   let parsed: unknown;
   try {
@@ -61,6 +60,29 @@ export function isOpenAIQuotaError(message: string | undefined): boolean {
     return false;
   }
   return isOpenAIQuotaEnvelope(parsed);
+}
+
+function httpFailure(text: string) {
+  // Native OpenAI responses can repeat the HTTP status before the JSON body.
+  const match = /^(?:OpenAI API error \((\d{3})\): |(\d{3}) )(.+)$/su.exec(text);
+  if (!match) return;
+  const status = Number(match[1] ?? match[2]);
+  const body = match[3] ?? "";
+  return { status, body: body.startsWith(`${status} `) ? body.slice(4) : body };
+}
+
+function isAccessDenied(value: unknown): boolean {
+  if (!record(value) || !record(value.detail) || value.detail.error_code !== "access_denied") return false;
+  // Do not reinterpret a different provider error just because it mentions this detail.
+  return (
+    value.error === undefined &&
+    [value, value.detail].every(
+      (item) =>
+        (item.status === undefined || item.status === 403) &&
+        (item.code === undefined || item.code === "access_denied") &&
+        (item.error_code === undefined || item.error_code === "access_denied"),
+    )
+  );
 }
 
 export type RecoveryTrigger = "quota" | "restricted";
@@ -83,11 +105,9 @@ export function codexRecoveryCause(message: string | undefined): RecoveryCause {
       // Fall through to HTTP envelope check.
     }
   }
-  const http = /^(?:OpenAI API error \((\d{3})\): |(\d{3}) )(.+)$/u.exec(text);
+  const http = httpFailure(text);
   if (!http) return false;
-  const status = Number(http[1] ?? http[2]);
-  let body = http[3] ?? "";
-  if (body.startsWith(`${status} `)) body = body.slice(`${status} `.length);
+  const { status, body } = http;
   if (status === 429 && (body === "The usage limit has been reached" || CODEX_FRIENDLY_QUOTA_RE.test(body))) {
     return "quota";
   }
@@ -97,6 +117,7 @@ export function codexRecoveryCause(message: string | undefined): RecoveryCause {
   } catch {
     return false;
   }
+  if (status === 403 && isAccessDenied(parsed)) return "restricted";
   if (isCodexAccountUnusableEnvelope(parsed) && status >= 400 && status < 500 && status !== 401) return "restricted";
   if (status !== 429 && status !== 402 && status !== 403) return false;
   return codexEnvelopeCause(parsed, status);
@@ -104,7 +125,15 @@ export function codexRecoveryCause(message: string | undefined): RecoveryCause {
 
 function poolRecoveryCause(message: string | undefined, provider: OpenAIPoolProviderId): RecoveryCause {
   if (provider === "openai-codex") return codexRecoveryCause(message);
-  return isOpenAIQuotaError(message) && "quota";
+  if (isOpenAIQuotaError(message)) return "quota";
+  if (!message) return false;
+  const http = httpFailure(message.startsWith("Error: ") ? message.slice(7) : message);
+  if (http?.status !== 403) return false;
+  try {
+    return isAccessDenied(JSON.parse(http.body)) && "restricted";
+  } catch {
+    return false;
+  }
 }
 
 function isOpenAIQuotaEnvelope(value: unknown): boolean {
@@ -211,8 +240,8 @@ export function captureQuotaEvidence(
       cause = false;
       const inspectStatus =
         response.status === 429 ||
-        (provider === "openai-codex" &&
-          (response.status === 400 || response.status === 402 || response.status === 403));
+        response.status === 403 ||
+        (provider === "openai-codex" && (response.status === 400 || response.status === 402));
       if (!inspectStatus || !response.body) return response;
       const copy = response.clone();
       const reader = copy.body?.getReader();
