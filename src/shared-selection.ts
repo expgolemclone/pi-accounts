@@ -9,6 +9,7 @@ import {
   type ProviderAccountsData,
   parseAccountName,
   type StoredCredential,
+  setEdgeLink,
 } from "./account-store.ts";
 import type { AccountProviderId } from "./oauth.ts";
 
@@ -174,6 +175,7 @@ export function removeStoredAccount(
   const accounts = defineOwnMap(state.accounts);
   delete accounts[name];
   const provider = { ...state, accounts };
+  setEdgeLink(provider, name);
   if (provider.active === name) delete provider.active;
   const next = { ...data, providers: defineOwn(data.providers, providerId, provider) };
   if (!isOpenAIPoolProvider(providerId)) return { data: next, removed: true };

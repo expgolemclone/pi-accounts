@@ -7,6 +7,7 @@ import {
   defineOwn,
   getOwnCredential,
   type StoredCredential,
+  setEdgeLink,
 } from "../account-store.ts";
 import {
   chooseOpenAIAccount,
@@ -338,6 +339,8 @@ export async function pullLogins(
       // A normal pull has no mirror-wide SHA check. Do not roll back a rotation completed while waiting for the lock.
       if (!mirror && existing && (await readLogin(session, path, signal)).sha !== login.sha) return "conflicts";
       const state = data.providers[provider] ?? { accounts: {} };
+      // A shared name can be replaced by a different person on another PC.
+      setEdgeLink(state, account);
       data.providers[provider] = {
         ...state,
         accounts: defineOwn(state.accounts, account, linkedCredential(session.repo, credential)),

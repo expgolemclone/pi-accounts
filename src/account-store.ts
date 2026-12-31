@@ -19,10 +19,28 @@ export function credentialGeneration(credential: StoredCredential | undefined): 
   return typeof generation === "string" && generation.length > 0 ? generation : undefined;
 }
 
+// Local-only recovery hints. A rejected login can be repaired without retaining its tokens.
+export type EdgeLink = { id?: string; email?: string };
+export const emailPattern = /^[^@\s\p{Cc}\p{Cf}]+@[^@\s\p{Cc}\p{Cf}]+$/u;
+
+// Only a matching hint for the user's selection, never proof of identity or permission.
+export function loginEmail(credential: StoredCredential | undefined): string | undefined {
+  try {
+    const payload = credential?.access.split(".")[1];
+    if (!payload) return;
+    const email = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))?.["https://api.openai.com/profile"]
+      ?.email;
+    if (typeof email === "string" && emailPattern.test(email)) return email.toLowerCase();
+  } catch {
+    // OpenAI tokens need not contain a profile. Require explicit selection instead.
+  }
+}
+
 export type ProviderAccountsData = {
   [key: string]: unknown;
   /** Default for sessions without a saved provider selection; not the current session account. */
   active?: string;
+  edgeProfiles?: Record<string, EdgeLink>;
   accounts: Record<string, StoredCredential>;
 };
 
@@ -217,6 +235,22 @@ function normalizeProviderState(value: unknown): ProviderAccountsData {
     });
   }
   const state: ProviderAccountsData = { ...value, accounts };
+  if (value.edgeProfiles !== undefined) {
+    if (!isRecord(value.edgeProfiles)) throw new Error("Invalid Edge profile links.");
+    const links = Object.create(null) as Record<string, EdgeLink>;
+    for (const [name, link] of Object.entries(value.edgeProfiles)) {
+      if (
+        !parseAccountName(name).ok ||
+        !isRecord(link) ||
+        (link.id !== undefined && (typeof link.id !== "string" || !/^[a-f0-9]{32}$/.test(link.id))) ||
+        (link.email !== undefined && (typeof link.email !== "string" || !emailPattern.test(link.email)))
+      ) {
+        throw new Error("Invalid Edge profile link.");
+      }
+      links[name] = { ...(link.id && { id: link.id }), ...(link.email && { email: link.email }) };
+    }
+    state.edgeProfiles = links;
+  }
   if (active) state.active = active;
   else delete state.active;
   return state;
@@ -314,6 +348,17 @@ export function defineOwn<T>(source: Record<string, T>, name: string, value: T):
     writable: true,
   });
   return next;
+}
+
+export function setEdgeLink(state: ProviderAccountsData, name: string, link?: EdgeLink): void {
+  if (link) {
+    state.edgeProfiles = defineOwn(state.edgeProfiles ?? {}, name, link);
+  } else if (state.edgeProfiles) {
+    const links = defineOwnMap(state.edgeProfiles);
+    delete links[name];
+    if (Object.keys(links).length) state.edgeProfiles = links;
+    else delete state.edgeProfiles;
+  }
 }
 
 export function getOwnCredential(

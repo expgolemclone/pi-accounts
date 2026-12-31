@@ -14,8 +14,10 @@ import {
   credentialGeneration,
   defineOwn,
   getOwnCredential,
+  loginEmail,
   type ProviderAccountsData,
   type StoredCredential,
+  setEdgeLink,
 } from "./account-store.ts";
 import type { AccountActivationErrorCode } from "./accounts-protocol.ts";
 import { EffectiveAuthConflictError, verifyModelApiKeyAuth } from "./model-auth-verification.ts";
@@ -109,7 +111,10 @@ function raceWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<
 export function notifyRevokedLogin(ctx: ExtensionContext, provider: AccountProviderAdapter, name?: string): void {
   const label = name === undefined ? "selected by PI_ACCOUNT" : `"${name}"`;
   ctx.ui.notify(
-    `Removed ${provider.displayName} account ${label} from this PC: OAuth login is no longer valid.`,
+    `Removed ${provider.displayName} account ${label} from this PC: OAuth login is no longer valid.` +
+      (isOpenAIPoolProvider(provider.id) && name && process.platform === "win32"
+        ? ` Use /accounts repair ${provider.id}:${name} to sign in again in Edge.`
+        : " Use /accounts to sign in again."),
     "warning",
   );
 }
@@ -165,6 +170,13 @@ export async function refreshStoredAccountCredential(
         signal.throwIfAborted();
         const outcome = removeStoredAccount(data, providerId, name);
         removed = outcome.removed;
+        if (removed && isOpenAIPoolProvider(providerId) && process.platform === "win32") {
+          const prior = state.edgeProfiles?.[name];
+          setEdgeLink(outcome.data.providers[providerId], name, {
+            id: prior?.id,
+            email: loginEmail(current) ?? prior?.email,
+          });
+        }
         return outcome.data;
       }
       const credential =

@@ -168,14 +168,16 @@ export async function loginWithOAuthUI(
   ctx: ExtensionCommandContext,
   adapter: AccountProviderAdapter,
   signal: AbortSignal,
+  openAuthorization?: (url: string, signal: AbortSignal) => Promise<void>,
 ): Promise<OAuthCredential> {
   const oauth = resolveProviderOAuth(adapter, ctx);
   const options = createLoginOptions(ctx.cwd);
   if (ctx.mode !== "tui") {
+    if (openAuthorization) throw new Error("Edge repair requires the interactive Pi terminal.");
     return oauth.login(createOAuthInteraction(ctx, adapter.displayName, signal), options);
   }
   const result = await ctx.ui.custom<NativeOAuthLoginResult>((tui, _theme, _keybindings, done) => {
-    const flow = new NativeOAuthLoginFlow(tui, adapter, oauth, options, signal, done);
+    const flow = new NativeOAuthLoginFlow(tui, adapter, oauth, options, signal, done, openAuthorization);
     flow.start();
     return flow;
   });
@@ -200,6 +202,7 @@ class NativeOAuthLoginFlow {
   private current: NativeOAuthComponent;
   private focusedState = false;
   private completed = false;
+  private opening?: Promise<void>;
 
   constructor(
     private readonly tui: ConstructorParameters<typeof LoginDialogComponent>[0],
@@ -208,6 +211,7 @@ class NativeOAuthLoginFlow {
     private readonly options: LoginOptions,
     ownerSignal: AbortSignal,
     private readonly done: (result: NativeOAuthLoginResult) => void,
+    private readonly openAuthorization?: (url: string, signal: AbortSignal) => Promise<void>,
   ) {
     this.dialog = new LoginDialogComponent(tui, adapter.id, () => this.controller.abort(), adapter.displayName);
     this.current = this.dialog;
@@ -236,7 +240,12 @@ class NativeOAuthLoginFlow {
       },
       this.options,
     );
-    void abortable(login, this.signal).then(
+    const authorized = login.then(async (credential) => {
+      if (this.openAuthorization && !this.opening) throw new Error("Missing browser authorization request.");
+      await this.opening;
+      return credential;
+    });
+    void abortable(authorized, this.signal).then(
       (credential) => this.finish({ ok: true, credential }),
       (error) => this.finish({ ok: false, error }),
     );
@@ -260,7 +269,10 @@ class NativeOAuthLoginFlow {
   }
 
   private async prompt(prompt: AuthPrompt): Promise<string> {
-    if (prompt.type === "select") return this.select(prompt);
+    if (prompt.type === "select") {
+      if (this.openAuthorization && prompt.options.some((option) => option.id === "browser")) return "browser";
+      return this.select(prompt);
+    }
     const response =
       prompt.type === "manual_code"
         ? this.dialog.showManualInput(prompt.message)
@@ -310,7 +322,16 @@ class NativeOAuthLoginFlow {
     if (this.completed) return;
     switch (event.type) {
       case "auth_url":
-        this.dialog.showAuth(event.url, event.instructions);
+        if (!this.openAuthorization) this.dialog.showAuth(event.url, event.instructions);
+        else if (!this.opening) {
+          // showAuth also launches the system browser. Never send a dedicated login there.
+          this.dialog.showWaiting("Verifying the selected Edge profile...");
+          this.opening = this.openAuthorization(event.url, this.signal);
+          void this.opening.catch((error) => {
+            this.finish({ ok: false, error });
+            this.controller.abort();
+          });
+        }
         break;
       case "device_code":
         this.dialog.showDeviceCode(event);

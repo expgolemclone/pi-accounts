@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import { beforeAll, test } from "vitest";
+import { beforeAll, test, vi } from "vitest";
 import accountsExtension, { AccountStore, FAIL_CLOSED_API_KEY, parseAccountName } from "../../src/accounts.js";
+import { edgeBrowser, repairLogin } from "../../src/edge-repair.js";
 import {
   createBuiltinProviderAdapters,
   createOAuthInteraction,
@@ -9,7 +10,7 @@ import {
   resolveProviderOAuth,
 } from "../../src/oauth.js";
 import { OAUTH_CREDENTIAL_SOURCE_CHANNEL } from "../../src/oauth-credential-source.js";
-import { RuntimeAuthCoordinator } from "../../src/runtime-auth.js";
+import { RuntimeAuthCoordinator, refreshStoredAccountCredential } from "../../src/runtime-auth.js";
 import { InMemoryAccountStorageBackend } from "../../src/storage.js";
 import { isolateAccountEnvironment } from "../isolate-account-environment.js";
 import { createCustomSelectorHarness, createMockPi } from "../support.js";
@@ -208,6 +209,135 @@ test("TUI OAuth login uses Pi's native dialog across provider-owned steps", asyn
   assert.equal((await login).access, "access-native-dialog");
   assert.equal(selectedMethod, "device");
   assert.equal(manualCode, "callback-value");
+});
+
+const edgeTest = test.runIf(process.platform === "win32");
+const profile = { id: "1".repeat(32), name: "owner@example.test" };
+const repairContext = (selections: string[], confirms?: boolean[]) =>
+  createInteractiveAccountContext(
+    {
+      mode: "tui",
+      custom: async (factory: unknown) => createCustomSelectorHarness(factory, 100).resultPromise,
+    },
+    { selections, confirms },
+  );
+
+function edgeProvider() {
+  const provider = fakeProvider("openai");
+  provider.oauth.login = async (interaction) => {
+    const selected = await interaction.prompt({
+      type: "select",
+      message: "Method",
+      options: [
+        { id: "browser", label: "Browser" },
+        { id: "device", label: "Code" },
+      ],
+    });
+    assert.equal(selected, "browser");
+    interaction.notify({ type: "auth_url", url: "https://auth.openai.com/fixture?state=private" });
+    return credential("repaired");
+  };
+  return provider;
+}
+
+edgeTest("revoked login is repaired in a confirmed Edge profile without displacing the active account", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const selection = { provider: "openai", account: "safe", revision: "original" };
+  await store.write({
+    version: 1,
+    sharedSelection: selection,
+    providers: {
+      openai: {
+        active: "safe",
+        accounts: { safe: credential("good"), old: credential("invalid", { expires: 0 }) },
+      },
+    },
+  });
+  const provider = edgeProvider();
+  provider.oauth.refresh = async () => {
+    throw { status: 400, error: "invalid_grant" };
+  };
+  const { ctx, notifications, selectCalls } = repairContext(["openai:old - sign-in required", profile.name]);
+  const signal = new AbortController().signal;
+  assert.equal(
+    await refreshStoredAccountCredential(store, "openai", "old", provider, ctx, Date.now(), signal),
+    "removed",
+  );
+  assert.doesNotMatch(JSON.stringify(store.read()), /access-invalid|refresh-invalid/);
+  vi.spyOn(edgeBrowser, "profiles").mockResolvedValue([profile]);
+  const opened = vi.spyOn(edgeBrowser, "authorize").mockResolvedValue(undefined);
+  const mock = createMockPi();
+  accountsExtension(mock.pi, { store, providers: [provider] });
+  await mock.commands.get("accounts")?.handler("repair", ctx);
+  const result = store.read();
+  assert.equal(opened.mock.calls.length, 1, JSON.stringify(notifications));
+  assert.deepEqual(opened.mock.calls[0]?.slice(0, 2), [profile, "https://auth.openai.com/fixture?state=private"]);
+  assert.equal(result.providers.openai.accounts.old.access, "access-repaired");
+  assert.equal(result.providers.openai.edgeProfiles?.old?.id, profile.id);
+  assert.deepEqual(result.sharedSelection, selection);
+  assert.equal(selectCalls.length, 2);
+  assert.doesNotMatch(JSON.stringify(notifications), /private|access-repaired|refresh-repaired/);
+
+  const again = repairContext([]);
+  await repairLogin(again.ctx, store, [provider], signal, "openai:old");
+  assert.equal(again.selectCalls.length, 0);
+  assert.equal(again.confirmCalls.length, 1);
+  assert.equal(opened.mock.calls.length, 2);
+  assert.equal(store.read().providers.openai.active, "safe");
+});
+
+edgeTest("Edge repair skips stale IDs and declines, and releases the session lock after failed handoff", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  await store.updateProvider("openai", () => ({
+    accounts: {},
+    edgeProfiles: { lost: { id: profile.id, email: profile.name } },
+  }));
+  const provider = edgeProvider();
+  const run = async (accept = true) => {
+    const ui = repairContext([], [accept]);
+    await repairLogin(ui.ctx, store, [provider], new AbortController().signal, "openai:lost");
+    return ui;
+  };
+  const profiles = vi.spyOn(edgeBrowser, "profiles").mockResolvedValue([{ ...profile, id: "2".repeat(32) }]);
+  const open = vi.spyOn(edgeBrowser, "authorize").mockRejectedValueOnce(new Error("Profile closed"));
+  assert.equal((await run()).confirmCalls.length, 0);
+  profiles.mockResolvedValue([profile]);
+  await run(false);
+  assert.equal(open.mock.calls.length, 0);
+  await assert.rejects(run(), /Profile closed/);
+  assert.equal(store.read().providers.openai.accounts.lost, undefined);
+  open.mockImplementationOnce(async () => {
+    assert.match((await run()).notifications.at(-1)?.message ?? "", /Another Pi session/);
+  });
+  await run();
+  assert.equal(open.mock.calls.length, 2);
+  assert.equal(store.read().providers.openai.active, "lost");
+  assert.equal(store.read().providers.openai.accounts.lost.access, "access-repaired");
+});
+
+edgeTest("a different OAuth user or a concurrent replacement cannot overwrite the login being repaired", async () => {
+  const store = new AccountStore(new InMemoryAccountStorageBackend());
+  const access = (email: string) =>
+    "header." +
+    Buffer.from(JSON.stringify({ "https://api.openai.com/profile": { email } })).toString("base64url") +
+    ".signature";
+  await store.updateProvider("openai", () => ({
+    accounts: { work: credential("current", { access: access(profile.name) }) },
+  }));
+  const provider = edgeProvider();
+  const login = provider.oauth.login;
+  const run = () => repairLogin(repairContext([]).ctx, store, [provider], new AbortController().signal, "openai:work");
+  vi.spyOn(edgeBrowser, "profiles").mockResolvedValue([profile]);
+  const open = vi.spyOn(edgeBrowser, "authorize").mockResolvedValue(undefined);
+  provider.oauth.login = async (...args) => ({ ...(await login(...args)), access: access("different@example.test") });
+  await assert.rejects(run(), /Different ChatGPT login/);
+  assert.equal(store.read().providers.openai.accounts.work.access, access(profile.name));
+  provider.oauth.login = login;
+  open.mockImplementationOnce(async () => {
+    await store.updateProvider("openai", () => ({ accounts: { work: credential("newer") } }));
+  });
+  await assert.rejects(run(), /changed during repair/);
+  assert.equal(store.read().providers.openai.accounts.work.access, "access-newer");
 });
 
 test("TUI OAuth login aborts provider work on Escape and component disposal", async () => {

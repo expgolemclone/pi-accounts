@@ -14,6 +14,7 @@ import {
   normalizeStoredCredential,
   parseAccountName,
   type StoredCredential,
+  setEdgeLink,
 } from "./account-store.ts";
 import { registerAccountsProtocol } from "./accounts-protocol.ts";
 import { completeGitHubCommand } from "./github/actions.ts";
@@ -835,18 +836,43 @@ function createAccountCommand(
   getMenuOwner: (owner: SessionSelectionOwner) => { signal: AbortSignal; isCurrent(): boolean },
 ) {
   return {
-    description: "Manage OAuth accounts. Use /accounts github to push, pull or unshare OpenAI logins.",
-    getArgumentCompletions: completeGitHubCommand,
+    description: "Manage OAuth accounts. Use /accounts repair for Edge sign-in or /accounts github to share logins.",
+    getArgumentCompletions: (prefix: string) => {
+      const github = completeGitHubCommand(prefix);
+      return process.platform === "win32" && "repair".startsWith(prefix)
+        ? [
+            { value: "repair", label: "repair", description: "Sign in again in a dedicated Edge profile" },
+            ...(github ?? []),
+          ]
+        : github;
+    },
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const owner = await ensureSessionOwner(ctx);
       const menuOwner = getMenuOwner(owner);
       if (!menuOwner.isCurrent()) return;
       const command = args.trim().replace(/\s+/g, " ");
-      if (command === "github" || command.startsWith("github ")) {
-        const { runGitHubCommand } = await import("./github/menu.ts");
+      const repair = command === "repair" || command.startsWith("repair ");
+      if (repair || command === "github" || command.startsWith("github ")) {
         if (menuOwner.isCurrent()) {
           const previousRevision = readSharedSelectionSnapshot(store);
-          await runGitHubCommand(command, ctx, store, menuOwner.signal);
+          if (repair) {
+            if (hasEnvironmentSelection(owner))
+              return ctx.ui.notify("Unset PI_ACCOUNT before repairing an OpenAI login.", "warning");
+            try {
+              const { repairLogin } = await import("./edge-repair.ts");
+              await repairLogin(ctx, store, openaiPoolProviders, menuOwner.signal, command.slice(7));
+            } catch {
+              if (menuOwner.isCurrent())
+                ctx.ui.notify(
+                  "Repair stopped. Check the login and close its Edge window. Run Pi without elevation if gsudo is unavailable.",
+                  "error",
+                );
+              return;
+            }
+          } else {
+            const { runGitHubCommand } = await import("./github/menu.ts");
+            await runGitHubCommand(command, ctx, store, menuOwner.signal);
+          }
           if (
             menuOwner.isCurrent() &&
             !hasEnvironmentSelection(owner) &&
@@ -934,14 +960,11 @@ async function loginAccount(
     let credential = normalizeStoredCredential(await loginWithOAuthUI(ctx, adapter, signal), parsed.name);
     if (!isCurrent()) return;
     if (isOpenAIPoolProvider(adapter.id)) credential = { ...credential, piAccountsGeneration: randomUUID() };
-    await store.updateProvider(adapter.id, (state) =>
-      isCurrent()
-        ? {
-            ...state,
-            accounts: defineOwn(state.accounts, parsed.name, credential),
-          }
-        : state,
-    );
+    await store.updateProvider(adapter.id, (state) => {
+      if (!isCurrent()) return state;
+      setEdgeLink(state, parsed.name);
+      return { ...state, accounts: defineOwn(state.accounts, parsed.name, credential) };
+    });
     if (!isCurrent()) return;
     credentialSaved = true;
     const result = hasEnvironmentSelection(session)

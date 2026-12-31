@@ -100,7 +100,14 @@ export class OpenAIRequests {
     const operation = AbortSignal.any([signal, controller.signal]);
     const pending: Pending = { revision: selection.revision, controller };
     if (!ctx.isIdle()) session.pending = pending;
-    ctx.ui.notify("Checking saved OpenAI and Codex accounts for automatic recovery.", "warning");
+    const reason =
+      trigger === "restricted" && selection.account !== null
+        ? `Access restricted for ${selection.provider}:${selection.account}. Check the workspace. ` +
+          (process.platform === "win32"
+            ? `To sign in again: /accounts repair ${selection.provider}:${selection.account}. `
+            : "")
+        : "";
+    ctx.ui.notify(`${reason}Checking saved OpenAI and Codex accounts for automatic recovery.`, "warning");
     // Await while the request's operation signal is still active. Escape cancels
     // all probes here; there must be no asynchronous waiting at the final boundary.
     pending.completion = this.recovery
