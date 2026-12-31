@@ -3,7 +3,7 @@ import type { StoredCredential } from "../account-store.ts";
 import type { AccountProviderId } from "../oauth.ts";
 import { isOpenAIPoolProvider } from "../shared-selection.ts";
 import { GitHubError, githubFiles, loginPath, parseRepo } from "./files.ts";
-import { cachedCredential, claimLogin, readLogin, restoreClaimState, stringifyLogin, transferable } from "./login.ts";
+import { cachedCredential, claimLogin, readLogin, stringifyLogin, transferable } from "./login.ts";
 import { finishPending, savePending } from "./pending.ts";
 
 const RELOGIN = "GitHub login refresh failed. Sign in again before sharing a replacement.";
@@ -43,19 +43,20 @@ export async function refreshGitHubAccount(
     throw new GitHubError("Another PC claimed this login. Retry on that PC or sign in again. No token was reused.");
   }
 
-  let credential: StoredCredential;
+  let credential: StoredCredential | undefined;
+  let revoked = false;
   try {
     const refreshed = await refresh(claimed.credential);
-    if (refreshed === "revoked") {
-      // No rotation occurred. Release our claim without altering the shared login.
-      await restoreClaimState(session, claimed, undefined).catch(() => undefined);
-      return refreshed;
-    }
-    credential = transferable(refreshed);
+    if (refreshed === "revoked") revoked = true;
+    else credential = transferable(refreshed);
   } catch {
-    // Persist the re-login requirement before releasing the possibly consumed token.
+    // A possibly consumed grant must not be reused, but does not justify local removal.
+  }
+  if (!credential) {
+    // Keep the remote file, but prevent pull or another PC from reusing this grant.
     const blocked = { ...claimed, claim: { owner: claimed.claim.owner, kind: "blocked" as const } };
     await githubFiles.update(session, claimed.path, claimed.sha, stringifyLogin(blocked), "block failed login refresh");
+    if (revoked) return "revoked";
     throw new GitHubError(RELOGIN);
   }
 

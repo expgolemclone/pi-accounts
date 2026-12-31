@@ -727,7 +727,7 @@ test("lost claim response releases only our own claim and leaves another PC's ac
   assert.deepEqual(JSON.parse(files.get(path)?.content ?? "{}").claim, external.claim);
 });
 
-test("revoked grant releases remote claim and removes only local link; ambiguous error blocks reuse and allows delete", async () => {
+test("revoked grants cannot be pulled back after local removal and a new login can replace them", async () => {
   const { store, path } = await expiredLogin();
   const provider = fakeProvider("openai");
   provider.oauth.refresh = async () => {
@@ -737,9 +737,16 @@ test("revoked grant releases remote claim and removes only local link; ambiguous
     refreshStoredAccountCredential(store, "openai", "work", provider, createMockContext().ctx, Date.now(), signal);
   assert.equal(await run(), "removed");
   assert.equal(store.read().providers.openai.accounts.work, undefined);
+  assert.equal(JSON.parse(files.get(path)?.content ?? "{}").claim.kind, "blocked");
+  assert.equal((await pullLogins(SESSION, store, await sharedLogins(SESSION, signal), signal))?.conflicts, 1);
+  assert.equal(store.read().providers.openai.accounts.work, undefined);
+  await store.updateProvider("openai", () => ({ accounts: { work: credential("replacement") } }));
+  assert.equal((await pushLogins(SESSION, store, await localLogins(store, signal), signal))?.updated, 1);
   assert.equal(JSON.parse(files.get(path)?.content ?? "{}").claim, undefined);
+});
 
-  // Ambiguous error persists blocked claim without exposing tokens.
+test("ambiguous error blocks reuse and allows delete", async () => {
+  await expiredLogin();
   const renew = async () => {
     throw new Error("disclosed: refresh-old access-old");
   };

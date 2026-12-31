@@ -787,6 +787,10 @@ test("ambiguous refresh failures never delete saved credentials or clear the def
     new Error(
       'OpenAI OAuth token request failed (400): {"error":"invalid_client","error_description":"refresh_token_revoked"}',
     ),
+    new Error("invalid_grant"),
+    new Error('{"error":"invalid_grant"}'),
+    new Error('OpenAI API error (403): 403 {"detail":{"error_code":"access_denied"}}'),
+    new Error('OpenAI OAuth token request failed (403): {"detail":{"error_code":"access_denied"}}'),
     new Error("network error: invalid_grant"),
     new Error("invalid_grant: diagnostic message, not a token response"),
     Object.assign(new Error("invalid_grant"), { statusCode: 503 }),
@@ -881,7 +885,7 @@ test("a cancelled refresh cannot remove a login on a late invalid_grant", async 
   provider.oauth.refresh = async () => {
     started();
     await gate;
-    throw new Error("invalid_grant");
+    throw new Error('OpenAI OAuth token request failed (400): {"error":"invalid_grant"}');
   };
   const coordinator = new RuntimeAuthCoordinator(provider);
   const { ctx, notifications } = createMockContext({ modelRegistry: runtimeHarness(createMockPi()).registry });

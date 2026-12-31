@@ -759,7 +759,7 @@ test("selecting a revoked login in the menu does not report a failed request aft
   const codex = fakeProvider("openai-codex");
   for (const provider of [openai, codex]) {
     provider.oauth.refresh = async () => {
-      throw new Error("invalid_grant");
+      throw { status: 400, error: "invalid_grant" };
     };
   }
   const mock = createMockPi();

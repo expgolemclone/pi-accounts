@@ -212,7 +212,7 @@ test.each(routes)(
     try {
       await h.session.prompt("first");
       h.providers[source].oauth.refresh = async () => {
-        throw new Error("invalid_grant");
+        throw { status: 400, error: "invalid_grant" };
       };
       await h.store.updateProvider(source, (state) => {
         state.accounts[initial.account].expires = 0;

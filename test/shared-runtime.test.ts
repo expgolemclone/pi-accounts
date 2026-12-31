@@ -502,7 +502,9 @@ test("an idle nested call can lose a revoked login, recover from quota and never
       state.accounts.a.expires = 0;
       return state;
     });
-    vi.spyOn(provider.oauth, "refresh").mockRejectedValue(new Error("invalid_grant"));
+    vi.spyOn(provider.oauth, "refresh").mockRejectedValue(
+      new Error('OpenAI OAuth token request failed (400): {"error":"invalid_grant"}'),
+    );
     const model = runtime.getModel("openai", "gpt-4o");
     assert.ok(model);
     const result = await runtime.completeSimple(model, {
