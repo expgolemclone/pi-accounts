@@ -8,7 +8,8 @@ import { beforeAll, test } from "vitest";
 import { stageExtension } from "./support.ts";
 
 const directory = getAgentDir();
-let checkout: string;
+let lockPath: string;
+let initialLock: string;
 let initial: Awaited<ReturnType<typeof start>>[];
 
 async function start(cache?: string) {
@@ -61,7 +62,9 @@ async function start(cache?: string) {
 }
 
 beforeAll(async () => {
-  checkout = await stageExtension(directory);
+  const checkout = await stageExtension(directory);
+  lockPath = join(checkout, "package-lock.json");
+  initialLock = await readFile(lockPath, "utf8");
   const token = `header.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url")}.signature`;
   await writeFile(
     join(directory, "settings.json"),
@@ -91,15 +94,17 @@ test("concurrent Pi CLIs discover a fresh checkout and select OpenAI without aut
   }
 });
 
-test("offline starts reuse matching dependencies but never silently use a stale runtime", async () => {
-  const path = join(checkout, "package-lock.json");
-  const lock = JSON.parse(await readFile(path, "utf8"));
-  const emptyCache = join(directory, "empty-cache");
-  lock.packages["node_modules/typescript"].version = "0.0.0";
-  await writeFile(path, JSON.stringify(lock));
-  assert.equal((await start(emptyCache)).provider, "openai");
+async function startOfflineWithChange(dependency: string) {
+  const lock = JSON.parse(initialLock);
+  lock.packages[`node_modules/${dependency}`].version = "0.0.0";
+  await writeFile(lockPath, JSON.stringify(lock));
+  return start(join(directory, "empty-cache"));
+}
 
-  lock.packages["node_modules/proper-lockfile"].version = "0.0.0";
-  await writeFile(path, JSON.stringify(lock));
-  await assert.rejects(start(emptyCache), /Pi Accounts could not install/);
+test("offline starts reuse the runtime after a development dependency change", async () => {
+  assert.equal((await startOfflineWithChange("typescript")).provider, "openai");
+});
+
+test("offline starts reject a stale runtime after a production dependency change", async () => {
+  await assert.rejects(startOfflineWithChange("proper-lockfile"), /Pi Accounts could not install/);
 });
